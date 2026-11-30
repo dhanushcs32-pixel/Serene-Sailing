@@ -1,6 +1,7 @@
 package com.serenesailing.block;
 
 import com.serenesailing.entity.RudderBlockEntity;
+import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
@@ -85,9 +86,9 @@ public class RudderBlock extends Block implements EntityBlock, SimpleWaterlogged
                             0.7f, 0.8f + (after + 45.0f) / 90.0f * 0.4f);
                 }
 
-                player.displayClientMessage(Component.literal(
-                        "\u00A7e" + Component.translatable("serenesailing.actionbar.rudder_angle",
-                                describeAngle(after)).getString()),
+                player.displayClientMessage(
+                        Component.translatable("serenesailing.actionbar.rudder_angle", describeAngle(after))
+                                .withStyle(ChatFormatting.YELLOW),
                         true);
             }
         }

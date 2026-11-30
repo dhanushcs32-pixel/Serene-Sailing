@@ -174,7 +174,8 @@ public record SetHelmAnglePayload(BlockPos pos, float angle) implements CustomPa
                 helm.setSteeringAngle(payload.angle());
 
                 if (helmSubLevel != null) {
-                    com.serenesailing.event.ServerPhysicsHandler.setHelmAngle(helmSubLevel.getUniqueId(), payload.angle());
+                    com.serenesailing.event.ServerPhysicsHandler.setHelmAngle(
+                            helmSubLevel.getUniqueId(), helm.getCurrentRudderAngle());
                 }
             }
         });

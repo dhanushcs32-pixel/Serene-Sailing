@@ -50,7 +50,7 @@ public class CapstanRenderer implements BlockEntityRenderer<CapstanBlockEntity> 
 
     @Override
     public int getViewDistance() {
-        return 128;
+        return 256;
     }
 
     @Override

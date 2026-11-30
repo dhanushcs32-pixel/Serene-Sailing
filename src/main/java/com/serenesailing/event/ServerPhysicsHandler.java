@@ -237,8 +237,23 @@ public class ServerPhysicsHandler {
         for (ServerLevel serverLevel : server.getAllLevels()) {
             ServerLevel weatherLevel = resolveWeatherQueryLevel(serverLevel);
             final boolean hasWeather2 = weatherLevel != null && Weather2Wind.isLoaded();
-            float targetAngle = hasWeather2 ? Weather2Wind.windAngle(weatherLevel) : 0.0f;
-            float targetSpeed = hasWeather2 ? Weather2Wind.windSpeed(weatherLevel) : 0.0f;
+            float targetAngle;
+            float targetSpeed;
+            if (hasWeather2) {
+                targetAngle = Weather2Wind.windAngle(weatherLevel);
+                targetSpeed = Weather2Wind.windSpeed(weatherLevel);
+            } else {
+                // Procedural fallback breeze when optional Weather2 is absent (~6-10 m/s clear, stronger in rain/thunder).
+                long t = serverLevel.getGameTime();
+                targetAngle = (float) (Math.sin(t * 0.00017) * 180.0 + Math.cos(t * 0.00007) * 90.0);
+                float baseSpeed = 0.40f + 0.12f * (float) Math.sin(t * 0.00031);
+                if (serverLevel.isThundering()) {
+                    baseSpeed = 0.85f + 0.15f * (float) Math.sin(t * 0.0011);
+                } else if (serverLevel.isRaining()) {
+                    baseSpeed = 0.62f + 0.12f * (float) Math.sin(t * 0.0007);
+                }
+                targetSpeed = Math.max(0.25f, baseSpeed);
+            }
 
             double targetRad = Math.toRadians(targetAngle);
             double targetX = -Math.sin(targetRad) * targetSpeed;

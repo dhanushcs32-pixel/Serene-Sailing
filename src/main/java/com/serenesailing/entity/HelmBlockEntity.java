@@ -162,7 +162,9 @@ public class HelmBlockEntity extends BlockEntity {
     public void tick() {
         // Server: release a hold whose player stopped talking to us (see HOLD_TIMEOUT_TICKS).
         if (this.activelyHeld && level != null && !level.isClientSide
-                && level.getGameTime() - this.lastInputGameTime > HOLD_TIMEOUT_TICKS) {
+                && (this.lastInputGameTime == Long.MIN_VALUE
+                || level.getGameTime() < this.lastInputGameTime
+                || level.getGameTime() - this.lastInputGameTime > HOLD_TIMEOUT_TICKS)) {
             this.activelyHeld = false;
             setChanged();
             level.sendBlockUpdated(worldPosition, getBlockState(), getBlockState(), 3);

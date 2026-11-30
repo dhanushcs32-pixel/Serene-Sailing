@@ -6,6 +6,7 @@ import dev.ryanhcode.sable.api.sublevel.ServerSubLevelContainer;
 import dev.ryanhcode.sable.api.sublevel.SubLevelContainer;
 import dev.ryanhcode.sable.sublevel.ServerSubLevel;
 import dev.ryanhcode.sable.sublevel.plot.LevelPlot;
+import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
@@ -201,9 +202,12 @@ public class SailBlock extends Block implements SimpleWaterloggedBlock {
             }
 
             String label = describeSailState(next);
-            player.displayClientMessage(Component.literal("\u00A7e" + Component.translatable(
-                    "serenesailing.actionbar.sail_state", label).getString()
-                    + String.format(" \u00A77(%d Canvas Blocks)", sheet.size())), true);
+            player.displayClientMessage(
+                    Component.translatable("serenesailing.actionbar.sail_state", label)
+                            .withStyle(ChatFormatting.YELLOW)
+                            .append(Component.literal(String.format(" (%d Canvas Blocks)", sheet.size()))
+                                    .withStyle(ChatFormatting.GRAY)),
+                    true);
         }
         return InteractionResult.sidedSuccess(level.isClientSide);
     }

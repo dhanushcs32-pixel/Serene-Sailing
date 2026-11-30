@@ -19,6 +19,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
@@ -36,12 +37,12 @@ import net.minecraft.world.phys.Vec3;
  */
 public class CapstanBlockEntity extends BlockEntity {
 
-    /** Anchor free-drop payout speed [blocks/tick] (~5 m/s in water). */
-    private static final float DROP_SPEED_PER_TICK = 0.25f;
-    /** Chain heave-in winch speed [blocks/tick] (~1.6 m/s at 20 tps). */
-    private static final float HEAVE_SPEED_PER_TICK = 0.08f;
-    /** Maximum straight-down seabed search depth [blocks]. */
-    private static final int MAX_SEABED_SEARCH = 48;
+    /** Anchor free-drop payout speed [blocks/tick] (~8 m/s in water). */
+    private static final float DROP_SPEED_PER_TICK = 0.40f;
+    /** Chain heave-in winch speed [blocks/tick] (~3.6 m/s at 20 tps). */
+    private static final float HEAVE_SPEED_PER_TICK = 0.18f;
+    /** Maximum straight-down seabed search depth [blocks] (reaches from tall decks down to Y=-64). */
+    private static final int MAX_SEABED_SEARCH = 160;
 
     private boolean anchored = false;
     /** Depth to the first solid, non-liquid block below the capstan. */
@@ -139,6 +140,7 @@ public class CapstanBlockEntity extends BlockEntity {
         }
 
         double overworldY = this.worldPosition.getY();
+        float prevSeabedDepth = this.seabedDepth;
         if (!level.isClientSide && this.anchored) {
             this.seabedDepth = findSeabedDepth();
             if (level instanceof ServerLevel serverLevel) {
@@ -200,9 +202,13 @@ public class CapstanBlockEntity extends BlockEntity {
             this.chainLength += Math.signum(diff) * step;
         }
 
-        // Throttled sync (~5 Hz) while the winch is actually moving or trail is shifting.
-        if (!level.isClientSide && (Math.abs(diff) > 0.001f || Math.abs(this.trailX - this.prevTrailX) > 0.01f || Math.abs(this.trailZ - this.prevTrailZ) > 0.01f)
-                && ++this.syncCounter % 4 == 0) {
+        // Sync immediately when seabed depth changes or the chain finishes settling; otherwise throttle to ~5 Hz.
+        boolean depthChanged = Math.abs(this.seabedDepth - prevSeabedDepth) > 0.25f;
+        boolean justSettled = Math.abs(diff) > 0.001f && Math.abs(diff) <= step;
+        boolean moving = Math.abs(diff) > 0.001f
+                || Math.abs(this.trailX - this.prevTrailX) > 0.01f
+                || Math.abs(this.trailZ - this.prevTrailZ) > 0.01f;
+        if (!level.isClientSide && (depthChanged || justSettled || (moving && ++this.syncCounter % 4 == 0))) {
             setChanged();
             level.sendBlockUpdated(worldPosition, getBlockState(), getBlockState(), 3);
         }
@@ -268,18 +274,22 @@ public class CapstanBlockEntity extends BlockEntity {
 
         // Start scanning 1 block below the capstan to clear ship hull/deck
         int scanStartY = (int) Math.floor(capstanWorldY) - 1;
+        int minBuildY = overworldLevel.getMinBuildHeight();
 
         BlockPos.MutableBlockPos scanPos = new BlockPos.MutableBlockPos();
 
         for (int d = 0; d <= MAX_SEABED_SEARCH; d++) {
-            scanPos.set(overworldX, scanStartY - d, overworldZ);
+            int y = scanStartY - d;
+            if (y < minBuildY) {
+                return (float) Math.max(0.0, capstanWorldY - minBuildY);
+            }
+            scanPos.set(overworldX, y, overworldZ);
             if (!overworldLevel.hasChunkAt(scanPos)) {
                 return (float) MAX_SEABED_SEARCH;
             }
             BlockState state = overworldLevel.getBlockState(scanPos);
-            FluidState fluid = overworldLevel.getFluidState(scanPos);
 
-            if (!state.isAir() && fluid.isEmpty() && state.blocksMotion()) {
+            if (!state.isAir() && !(state.getBlock() instanceof LiquidBlock) && state.blocksMotion()) {
                 // Top surface of the solid seabed block is at scanPos.getY() + 1.0.
                 // Measure true continuous distance from the capstan drum down:
                 double seabedTopY = (double) scanPos.getY() + 1.0;

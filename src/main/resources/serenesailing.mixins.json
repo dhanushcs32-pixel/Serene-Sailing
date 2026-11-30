@@ -9,7 +9,8 @@
     "EntityAirPocketMixin",
     "EntityWaveFluidMixin",
     "LevelBlockChangeMixin",
-    "NoiseBasedChunkGeneratorMixin"
+    "NoiseBasedChunkGeneratorMixin",
+    "ServerPlayerRespawnMixin"
   ],
   "client": [
     "SableWaterOnlyOcclusionMixin"

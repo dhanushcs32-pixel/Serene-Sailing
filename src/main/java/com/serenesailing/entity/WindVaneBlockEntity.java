@@ -36,14 +36,13 @@ public class WindVaneBlockEntity extends BlockEntity {
     /** Signed relative wind angle in degrees: negative = wind on port side, positive = starboard. */
     private float relativeWindAngleDeg;
     private String pointOfSail = "unknown";
-    /** Server-side throttle counter for client telemetry sync (~5 Hz). */
-    private int telemetryTick;
-    private int tickCount = 0;
-
     // Smooth angular interpolation state (degrees).
     private float prevAngle;
     private float currentAngle;
     private float targetAngle;
+    private float lastSyncedTargetAngle = Float.NaN;
+    private float lastSyncedApparentSpeed = Float.NaN;
+    private String lastSyncedPointOfSail = "";
 
     public WindVaneBlockEntity(BlockPos pos, BlockState state) {
         super(ModBlockEntities.WIND_VANE.get(), pos, state);
@@ -227,8 +226,17 @@ public class WindVaneBlockEntity extends BlockEntity {
         this.currentAngle = Mth.wrapDegrees(this.currentAngle + diff * 0.12f);
 
         if (serverLevel.getServer() != null && serverLevel.getServer().getTickCount() % 4 == 0) {
-            this.setChanged();
-            serverLevel.sendBlockUpdated(this.worldPosition, this.getBlockState(), this.getBlockState(), 3);
+            boolean changed = Float.isNaN(this.lastSyncedTargetAngle)
+                    || Math.abs(Mth.wrapDegrees(this.targetAngle - this.lastSyncedTargetAngle)) > 0.5f
+                    || Math.abs(this.apparentWindSpeed - this.lastSyncedApparentSpeed) > 0.1f
+                    || !this.pointOfSail.equals(this.lastSyncedPointOfSail);
+            if (changed) {
+                this.lastSyncedTargetAngle = this.targetAngle;
+                this.lastSyncedApparentSpeed = this.apparentWindSpeed;
+                this.lastSyncedPointOfSail = this.pointOfSail;
+                this.setChanged();
+                serverLevel.sendBlockUpdated(this.worldPosition, this.getBlockState(), this.getBlockState(), 3);
+            }
         }
     }
 
