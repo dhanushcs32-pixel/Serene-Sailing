@@ -92,7 +92,7 @@ public class HelmClientInputHandler {
         }
 
         if (event.getAction() == GLFW.GLFW_PRESS) {
-            if (mc.screen != null) {
+            if (mc.screen != null || mc.player.isSpectator()) {
                 return;
             }
             // Check if we're looking at a helm block
@@ -219,9 +219,9 @@ public class HelmClientInputHandler {
             return;
         }
 
-        // Auto-release if player walks > 4 blocks away from activeHelmPos
+        // Auto-release if player walks > 6 blocks away from activeHelmPos (accommodates 4.5-block survival reach)
         Vec3 helmWorld = resolveHelmWorldCenter(mc, activeHelmPos);
-        if (mc.player.distanceToSqr(helmWorld) > 16.0) {
+        if (mc.player.distanceToSqr(helmWorld) > 36.0) {
             releaseSteering();
             return;
         }
@@ -260,13 +260,12 @@ public class HelmClientInputHandler {
      * camera orientation to eliminate abrupt snapping.
      */
     private static void releaseSteering() {
-        if (isSteeringHelm && activeHelmPos != null) {
+        Minecraft mc = Minecraft.getInstance();
+        if (isSteeringHelm && activeHelmPos != null && mc.getConnection() != null) {
             // Send current accumulatedRudder with held=false so HelmBlockEntity springs back smoothly at 0.09f.
             PacketDistributor.sendToServer(
                     new ServerboundSteerPayload(activeHelmPos, accumulatedRudder, false));
         }
-
-        Minecraft mc = Minecraft.getInstance();
         if (mc.player != null && isSteeringHelm) {
             mc.player.setYRot(lockedYaw);
             mc.player.setYHeadRot(lockedYaw);

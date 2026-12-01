@@ -31,11 +31,11 @@ import org.joml.Vector3d;
  */
 public class WindVaneBlockEntity extends BlockEntity {
 
-    private float trueWindSpeed;
-    private float apparentWindSpeed;
+    private volatile float trueWindSpeed;
+    private volatile float apparentWindSpeed;
     /** Signed relative wind angle in degrees: negative = wind on port side, positive = starboard. */
-    private float relativeWindAngleDeg;
-    private String pointOfSail = "unknown";
+    private volatile float relativeWindAngleDeg;
+    private volatile String pointOfSail = "unknown";
     // Smooth angular interpolation state (degrees).
     private float prevAngle;
     private float currentAngle;

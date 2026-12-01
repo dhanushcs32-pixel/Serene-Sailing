@@ -66,6 +66,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -270,6 +271,29 @@ public class ServerPhysicsHandler {
         }
     }
 
+    /**
+     * Main-thread periodic bilge purge (every 40 game ticks = 2 s).
+     * Running setBlock() from Sable's physics thread risks re-entrant physics deadlocks and chunk corruption.
+     */
+    @SubscribeEvent
+    public static void onServerTickPost(ServerTickEvent.Post event) {
+        MinecraftServer server = event.getServer();
+        if (server == null || server.getTickCount() % 40 != 0) {
+            return;
+        }
+        for (ServerLevel level : server.getAllLevels()) {
+            SubLevelContainer container = SubLevelContainer.getContainer(level);
+            if (!(container instanceof ServerSubLevelContainer serverContainer)) {
+                continue;
+            }
+            for (ServerSubLevel subLevel : serverContainer.getAllSubLevels()) {
+                if (!subLevel.isRemoved()) {
+                    purgeSubLevelHoldWater(subLevel);
+                }
+            }
+        }
+    }
+
     @SubscribeEvent
     public static void onPrePhysicsTick(ForgeSablePrePhysicsTickEvent event) {
         stepCounter.incrementAndGet();
@@ -430,9 +454,6 @@ public class ServerPhysicsHandler {
         // was preventing sternway display.
         double fwdSpeed = shipVelWorld.dot(forwardWorld);
         FORWARD_SPEED_CACHE.put(subLevelId, fwdSpeed);
-        for (TaffrailLogBlockEntity taffrail : steering.taffrails()) {
-            taffrail.setSpeedTelemetry((float) fwdSpeed);
-        }
 
         // Record initial forward velocity for momentum inertia guard
         double initialFwdSpeed = fwdSpeed;
@@ -550,13 +571,6 @@ public class ServerPhysicsHandler {
             meanWaterSurfaceY = baseWaterSurfaceY + attenuatedWaveOffset;
         }
 
-        // Automatic Sub-Level Interior Bilge Purge on Assembly & Periodically every 40 ticks
-        Long lastPurge = LAST_BILGE_PURGE_TICK.get(subLevelId);
-        long currentStep = stepCounter.get();
-        if (lastPurge == null || (currentStep - lastPurge) >= 40) {
-            purgeSubLevelHoldWater(subLevel);
-            LAST_BILGE_PURGE_TICK.put(subLevelId, currentStep);
-        }
 
         boolean hasEnclosedHold = steering.interiorAirVolume() > 50 || steering.hullHeight() >= 3.0;
         // anchored is already evaluated above for momentum redirection
@@ -805,10 +819,13 @@ public class ServerPhysicsHandler {
             Long lastCreak = CREAK_COOLDOWN.get(subLevel.getUniqueId());
             if (lastCreak == null || stepCounter.get() - lastCreak >= 60L) {
                 CREAK_COOLDOWN.put(subLevel.getUniqueId(), stepCounter.get());
-                level.playSound(null,
-                        BlockPos.containing(worldPos.x(), worldPos.y(), worldPos.z()),
-                        ModSounds.SHIP_CREAK.get(), SoundSource.AMBIENT,
-                        0.6f, 0.8f + level.random.nextFloat() * 0.4f);
+                MinecraftServer srv = level.getServer();
+                if (srv != null) {
+                    BlockPos soundPos = BlockPos.containing(worldPos.x(), worldPos.y(), worldPos.z());
+                    float pitch = 0.8f + ThreadLocalRandom.current().nextFloat() * 0.4f;
+                    srv.execute(() -> level.playSound(null, soundPos,
+                            ModSounds.SHIP_CREAK.get(), SoundSource.AMBIENT, 0.6f, pitch));
+                }
             }
         }
 
@@ -845,9 +862,12 @@ public class ServerPhysicsHandler {
             // Wind billow while the sails generate near-maximum lift.
             double maxAeroRef = steering.sailAreaEfficiency() * FORCE_PER_FULL_SAIL_N;
             if (!anchored && maxAeroRef > 0.0 && signedThrustN >= maxAeroRef * 0.75 && stepCounter.get() % 100L == 0L) {
-                level.playSound(null,
-                        BlockPos.containing(worldPos.x(), worldPos.y(), worldPos.z()),
-                        ModSounds.WIND_BILLOW.get(), SoundSource.AMBIENT, 0.7f, 1.0f);
+                MinecraftServer srv = level.getServer();
+                if (srv != null) {
+                    BlockPos soundPos = BlockPos.containing(worldPos.x(), worldPos.y(), worldPos.z());
+                    srv.execute(() -> level.playSound(null, soundPos,
+                            ModSounds.WIND_BILLOW.get(), SoundSource.AMBIENT, 0.7f, 1.0f));
+                }
             }
         }
 
@@ -1026,13 +1046,19 @@ public class ServerPhysicsHandler {
         if (!anchored) {
             unifiedSteeringAngle = getUnifiedSteeringAngle(subLevel, rudders);
             // Ensure all active contraption rudders are synchronized to the unified helm deflection angle
+            final float syncAngle = unifiedSteeringAngle;
             for (RudderInfo rudder : rudders) {
-                if (rudder.blockEntity().isRemoved()) continue;
-                if (rudder.blockEntity().getSteeringAngle() != unifiedSteeringAngle) {
-                    rudder.blockEntity().setSteeringAngle(unifiedSteeringAngle);
-                    rudder.blockEntity().setChanged();
-                    Level rLvl = rudder.blockEntity().getLevel() != null ? rudder.blockEntity().getLevel() : level;
-                    rLvl.sendBlockUpdated(rudder.blockEntity().getBlockPos(), rudder.blockEntity().getBlockState(), rudder.blockEntity().getBlockState(), 3);
+                RudderBlockEntity rudderBe = rudder.blockEntity();
+                if (rudderBe.isRemoved()) continue;
+                if (Math.abs(rudderBe.getSteeringAngle() - syncAngle) > 0.01f) {
+                    MinecraftServer srv = level.getServer();
+                    if (srv != null) {
+                        srv.execute(() -> {
+                            if (!rudderBe.isRemoved() && Math.abs(rudderBe.getSteeringAngle() - syncAngle) > 0.01f) {
+                                rudderBe.setSteeringAngle(syncAngle);
+                            }
+                        });
+                    }
                 }
             }
             if (!rudders.isEmpty() && Math.abs(unifiedSteeringAngle) >= 0.5f) {

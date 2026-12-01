@@ -10,7 +10,7 @@ import net.minecraft.world.level.block.state.BlockState;
 
 public class RudderBlockEntity extends BlockEntity {
 
-    private float steeringAngle = 0.0f; // [-45.0, +45.0] degrees
+    private volatile float steeringAngle = 0.0f; // [-45.0, +45.0] degrees
 
     public RudderBlockEntity(BlockPos pos, BlockState state) {
         super(ModBlockEntities.RUDDER.get(), pos, state);

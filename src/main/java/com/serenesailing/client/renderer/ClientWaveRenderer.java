@@ -114,6 +114,19 @@ public class ClientWaveRenderer {
     private static float[][] cachedBiomeMultiplier = new float[0][0];
     private static byte[][] cachedSkyLight = new byte[0][0];
     private static byte[][] cachedBlockLight = new byte[0][0];
+    // Reusable per-frame scratch buffers (sized alongside the water cache to eliminate ~1.6 MB/frame GC churn).
+    private static boolean[][] scratchMaskedByShipHull = new boolean[0][0];
+    private static boolean[][] scratchIsWorldWaterInterior = new boolean[0][0];
+    private static float[][] scratchVertDistToMaskedHull = new float[0][0];
+    private static float[][] scratchRawVertHullFeather = new float[0][0];
+    private static float[][] scratchVertHullFeather = new float[0][0];
+    private static float[][] scratchCellLightFactor = new float[0][0];
+    private static float[][] scratchRawVertShoreDist = new float[0][0];
+    private static float[][] scratchVertShoreDist = new float[0][0];
+    private static float[][] scratchWaveOffset = new float[0][0];
+    private static float[][] scratchVertFinalY = new float[0][0];
+    private static float[][] scratchVertLight = new float[0][0];
+    private static int[][] scratchVertPackedLight = new int[0][0];
 
     private static int cachedCenterX = Integer.MIN_VALUE;
     private static int cachedCenterZ = Integer.MIN_VALUE;
@@ -153,6 +166,19 @@ public class ClientWaveRenderer {
             cachedBiomeMultiplier = new float[cachedGridDim][cachedGridDim];
             cachedSkyLight = new byte[cachedGridDim][cachedGridDim];
             cachedBlockLight = new byte[cachedGridDim][cachedGridDim];
+            int vDim = cachedGridDim + 1;
+            scratchMaskedByShipHull = new boolean[cachedGridDim][cachedGridDim];
+            scratchIsWorldWaterInterior = new boolean[vDim][vDim];
+            scratchVertDistToMaskedHull = new float[vDim][vDim];
+            scratchRawVertHullFeather = new float[vDim][vDim];
+            scratchVertHullFeather = new float[vDim][vDim];
+            scratchCellLightFactor = new float[cachedGridDim][cachedGridDim];
+            scratchRawVertShoreDist = new float[vDim][vDim];
+            scratchVertShoreDist = new float[vDim][vDim];
+            scratchWaveOffset = new float[vDim][vDim];
+            scratchVertFinalY = new float[vDim][vDim];
+            scratchVertLight = new float[vDim][vDim];
+            scratchVertPackedLight = new int[vDim][vDim];
             cachedCenterX = Integer.MIN_VALUE;
             cachedCenterZ = Integer.MIN_VALUE;
             lastCacheUpdateTick = -1L;
@@ -503,7 +529,10 @@ public class ClientWaveRenderer {
         // surface boats and swimmers were actually on, which is what put the player under a second water ceiling.
 
         // --- Sable Sub-Level Hull Masking & Wave Attenuation ---
-        boolean[][] maskedByShipHull = new boolean[cachedGridDim][cachedGridDim];
+        boolean[][] maskedByShipHull = scratchMaskedByShipHull;
+        for (int gx = 0; gx < cachedGridDim; gx++) {
+            Arrays.fill(maskedByShipHull[gx], false);
+        }
 
         maskWaveGridByHoldEnvelopes(
                 maskedByShipHull,
@@ -518,7 +547,10 @@ public class ClientWaveRenderer {
 
         // Boundary Vertex Pinning: A corner vertex is interior to open ocean if all 4 adjacent
         // 1x1 cells are open water in the world terrain (excluding shorelines and docks).
-        boolean[][] isWorldWaterInterior = new boolean[vertDim][vertDim];
+        boolean[][] isWorldWaterInterior = scratchIsWorldWaterInterior;
+        for (int vi = 0; vi < vertDim; vi++) {
+            Arrays.fill(isWorldWaterInterior[vi], false);
+        }
         for (int vi = 1; vi < cachedGridDim; vi++) {
             for (int vj = 1; vj < cachedGridDim; vj++) {
                 if (isWaterSurface[vi - 1][vj - 1]
@@ -531,8 +563,8 @@ public class ClientWaveRenderer {
         }
 
         // O(V) Chamfer Euclidean distance field to nearest masked hull cell (replaces O(V * M) brute-force scan).
-        float[][] vertDistToMaskedHull = new float[vertDim][vertDim];
-        float[][] rawVertHullFeather = new float[vertDim][vertDim];
+        float[][] vertDistToMaskedHull = scratchVertDistToMaskedHull;
+        float[][] rawVertHullFeather = scratchRawVertHullFeather;
         boolean anyMaskedHull = false;
         for (int vi = 0; vi < vertDim; vi++) {
             Arrays.fill(vertDistToMaskedHull[vi], 99.0f);
@@ -584,7 +616,7 @@ public class ClientWaveRenderer {
         }
 
         // 3x3 spatial smoothing filter over vertHullFeather to eliminate mesh tears around ships
-        float[][] vertHullFeather = new float[vertDim][vertDim];
+        float[][] vertHullFeather = scratchVertHullFeather;
         for (int vi = 0; vi < vertDim; vi++) {
             for (int vj = 0; vj < vertDim; vj++) {
                 if (rawVertHullFeather[vi][vj] >= 0.999f) {
@@ -615,7 +647,7 @@ public class ClientWaveRenderer {
         // Vanilla water drops to ~0.12f - 0.16f at midnight
         float skySunFactor = 0.14f + 0.86f * Mth.clamp((clientSkyBrightness - 0.20f) / 0.80f, 0.0f, 1.0f);
 
-        float[][] cellLightFactor = new float[cachedGridDim][cachedGridDim];
+        float[][] cellLightFactor = scratchCellLightFactor;
         for (int gx = 0; gx < cachedGridDim; gx++) {
             for (int gz = 0; gz < cachedGridDim; gz++) {
                 int sky = cachedSkyLight[gx][gz] & 0xFF;
@@ -629,7 +661,7 @@ public class ClientWaveRenderer {
 
         // Smoothly interpolate vertex shore distance from adjacent water cells (2-pass
         // smoothed for organic curves)
-        float[][] rawVertShoreDist = new float[vertDim][vertDim];
+        float[][] rawVertShoreDist = scratchRawVertShoreDist;
         for (int vi = 0; vi < vertDim; vi++) {
             for (int vj = 0; vj < vertDim; vj++) {
                 float sum = 0.0f;
@@ -662,7 +694,7 @@ public class ClientWaveRenderer {
 
         // 3x3 spatial box filter over vertex shore distance so surf ribbons curve
         // organically without grid stair-stepping
-        float[][] vertShoreDist = new float[vertDim][vertDim];
+        float[][] vertShoreDist = scratchVertShoreDist;
         for (int vi = 0; vi < vertDim; vi++) {
             for (int vj = 0; vj < vertDim; vj++) {
                 if (rawVertShoreDist[vi][vj] > 12.0f) {
@@ -687,10 +719,10 @@ public class ClientWaveRenderer {
             }
         }
 
-        float[][] waveOffset = new float[vertDim][vertDim];
-        float[][] vertFinalY = new float[vertDim][vertDim];
-        float[][] vertLight = new float[vertDim][vertDim];
-        int[][] vertPackedLight = new int[vertDim][vertDim];
+        float[][] waveOffset = scratchWaveOffset;
+        float[][] vertFinalY = scratchVertFinalY;
+        float[][] vertLight = scratchVertLight;
+        int[][] vertPackedLight = scratchVertPackedLight;
 
         for (int vi = 0; vi < vertDim; vi++) {
             double vx = startX + vi * CELL_STEP;

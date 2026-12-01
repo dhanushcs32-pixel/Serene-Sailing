@@ -112,11 +112,13 @@ public class TaffrailLogBlockEntity extends BlockEntity {
         }
 
         int signal = (int) Mth.clamp(Math.abs(knots), 0.0f, MAX_KNOTS);
-        if (signal != this.redstoneSignal || Math.abs(this.speedMs - this.prevSpeedMs) > 0.05f) {
+        if (signal != this.redstoneSignal) {
             this.redstoneSignal = signal;
             setChanged();
             level.updateNeighbourForOutputSignal(worldPosition, getBlockState().getBlock());
             level.sendBlockUpdated(worldPosition, getBlockState(), getBlockState(), 3);
+        } else if (Math.abs(this.speedMs - this.prevSpeedMs) > 0.25f && this.tickCount % 10 == 0) {
+            setChanged();
         }
     }
 

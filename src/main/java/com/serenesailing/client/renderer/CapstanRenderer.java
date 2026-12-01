@@ -15,6 +15,8 @@ import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.phys.AABB;
 
 /**
  * Capstan block entity renderer: draws the deployed mooring chain as a column
@@ -51,6 +53,20 @@ public class CapstanRenderer implements BlockEntityRenderer<CapstanBlockEntity> 
     @Override
     public int getViewDistance() {
         return 256;
+    }
+
+    @Override
+    public AABB getRenderBoundingBox(CapstanBlockEntity be) {
+        BlockPos pos = be.getBlockPos();
+        float len = Math.max(be.getCurrentChainLength(), be.getSeabedDepth());
+        if (len <= 0.05f) {
+            return new AABB(pos);
+        }
+        double pad = Math.max(2.0, Math.max(Math.abs(be.getTrailX()), Math.abs(be.getTrailZ())) + 2.0);
+        return new AABB(
+                pos.getX() - pad, pos.getY() - len - 2.0, pos.getZ() - pad,
+                pos.getX() + 1.0 + pad, pos.getY() + 2.0, pos.getZ() + 1.0 + pad
+        );
     }
 
     @Override

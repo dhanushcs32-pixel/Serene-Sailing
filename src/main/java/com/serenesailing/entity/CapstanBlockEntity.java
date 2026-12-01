@@ -44,13 +44,15 @@ public class CapstanBlockEntity extends BlockEntity {
     /** Maximum straight-down seabed search depth [blocks] (reaches from tall decks down to Y=-64). */
     private static final int MAX_SEABED_SEARCH = 160;
 
-    private boolean anchored = false;
+    private volatile boolean anchored = false;
+    private volatile boolean depthMeasured = false;
+    private boolean syncedOnce = false;
     /** Depth to the first solid, non-liquid block below the capstan. */
-    private float seabedDepth = 0.0f;
+    private volatile float seabedDepth = 0.0f;
     /** Chain length last tick, for partial-tick interpolation. */
     private float prevChainLength = 0.0f;
     /** Currently deployed chain length [blocks]. */
-    private float chainLength = 0.0f;
+    private volatile float chainLength = 0.0f;
     /** Horizontal trailing offset (ship local X) of the anchor behind the capstan. */
     private float trailX = 0.0f;
     private float prevTrailX = 0.0f;
@@ -75,14 +77,22 @@ public class CapstanBlockEntity extends BlockEntity {
 
     /** Explicitly sets the anchor state (kept in sync with the blockstate). */
     public void setAnchored(boolean anchored) {
+        boolean droppingNow = anchored && !this.anchored;
         this.anchored = anchored;
+        if (droppingNow) {
+            if (this.level != null && !this.level.isClientSide) {
+                this.seabedDepth = findSeabedDepth();
+                this.depthMeasured = true;
+            } else {
+                this.depthMeasured = false;
+            }
+        }
         setChanged();
     }
 
     /** Toggles the anchor, updates the blockstate visual and syncs to clients. */
     public boolean toggleAnchor() {
-        this.anchored = !this.anchored;
-        setChanged();
+        setAnchored(!this.anchored);
         if (level != null && !level.isClientSide) {
             BlockState state = getBlockState();
             if (state.hasProperty(CapstanBlock.ANCHORED)) {
@@ -105,7 +115,8 @@ public class CapstanBlockEntity extends BlockEntity {
 
     /** True once the dropped anchor has reached the seabed and bites into the bottom. */
     public boolean isHolding() {
-        return this.anchored && (this.chainLength >= Math.max(0.5f, this.seabedDepth - 0.4f) || this.seabedDepth <= 0.5f);
+        return this.anchored && this.depthMeasured
+                && (this.chainLength >= Math.max(0.5f, this.seabedDepth - 0.4f) || this.seabedDepth <= 0.5f);
     }
 
     public float getTrailX() {
@@ -143,6 +154,7 @@ public class CapstanBlockEntity extends BlockEntity {
         float prevSeabedDepth = this.seabedDepth;
         if (!level.isClientSide && this.anchored) {
             this.seabedDepth = findSeabedDepth();
+            this.depthMeasured = true;
             if (level instanceof ServerLevel serverLevel) {
                 ServerSubLevel subLevel = resolveSubLevel(serverLevel);
                 if (subLevel != null) {
@@ -337,10 +349,16 @@ public class CapstanBlockEntity extends BlockEntity {
         this.trailX = Mth.clamp(this.trailX, -15.0f, 15.0f);
         this.trailZ = Mth.clamp(this.trailZ, -15.0f, 15.0f);
 
-        // Snap interpolation state so the chain does not visibly rewind.
-        this.prevChainLength = this.chainLength;
-        this.prevTrailX = this.trailX;
-        this.prevTrailZ = this.trailZ;
+        if (this.anchored && this.seabedDepth > 0.0f) {
+            this.depthMeasured = true;
+        }
+        // Only snap interpolation on initial load or large jumps so 4-tick syncs don't cause visible micro-stutters.
+        if (!this.syncedOnce || Math.abs(this.chainLength - this.prevChainLength) > 2.5f) {
+            this.prevChainLength = this.chainLength;
+            this.prevTrailX = this.trailX;
+            this.prevTrailZ = this.trailZ;
+            this.syncedOnce = true;
+        }
     }
 
     @Override

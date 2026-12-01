@@ -3,6 +3,7 @@ package com.serenesailing.network;
 import com.serenesailing.SereneSailing;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
+import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 import net.neoforged.neoforge.network.registration.PayloadRegistrar;
 
@@ -28,8 +29,13 @@ public final class ModNetworking {
                 SetHelmAnglePayload::handle);
 
         // Server -> client: authoritative wave state so remote clients render and ride the same ocean.
-        registrar.playToClient(WaveStatePayload.TYPE, WaveStatePayload.STREAM_CODEC,
-                com.serenesailing.client.ClientWaveStateHandler::handle);
+        if (FMLEnvironment.dist.isClient()) {
+            registrar.playToClient(WaveStatePayload.TYPE, WaveStatePayload.STREAM_CODEC,
+                    com.serenesailing.client.ClientWaveStateHandler::handle);
+        } else {
+            registrar.playToClient(WaveStatePayload.TYPE, WaveStatePayload.STREAM_CODEC,
+                    (payload, context) -> {});
+        }
 
         // New mouse-drag steering payload with activelyHeld flag
         registrar.playToServer(ServerboundSteerPayload.TYPE, ServerboundSteerPayload.STREAM_CODEC,

@@ -114,8 +114,16 @@ public final class ShipwrightSpectaclesOverlay {
         if (state.is(BlockTags.BASE_STONE_OVERWORLD)
                 || state.is(BlockTags.DIRT)
                 || state.is(BlockTags.SAND)
+                || state.is(BlockTags.TERRACOTTA)
+                || state.is(BlockTags.LEAVES)
+                || state.is(BlockTags.SNOW)
+                || state.is(BlockTags.ICE)
+                || state.is(BlockTags.FLOWERS)
+                || state.is(BlockTags.REPLACEABLE_BY_TREES)
                 || state.is(Blocks.GRAVEL)
                 || state.is(Blocks.CLAY)
+                || state.is(Blocks.SANDSTONE)
+                || state.is(Blocks.RED_SANDSTONE)
                 || state.is(Blocks.SEAGRASS)
                 || state.is(Blocks.TALL_SEAGRASS)
                 || state.is(Blocks.KELP)
@@ -249,11 +257,14 @@ public final class ShipwrightSpectaclesOverlay {
                     }
                 }
             }
+            Set<BlockPos> visitedSails = new HashSet<>();
             for (BlockPos seed : sailSeeds) {
+                if (!visitedSails.add(seed)) continue;
                 List<BlockPos> sheet = com.serenesailing.sail.SailPropagationHelper.findConnectedSailPositions(
                         seed, 1024, pos -> level.getBlockState(pos).is(ModBlocks.CANVAS_SAIL.get())
                 );
                 for (BlockPos sp : sheet) {
+                    visitedSails.add(sp);
                     if (res.gluedBlocks.size() < MAX_SHIP_BLOCKS) {
                         res.gluedBlocks.add(sp);
                         if (sp.getY() < shipMinY) {

@@ -48,6 +48,7 @@ public class HelmBlockEntity extends BlockEntity {
 
     /** True while a player is actively holding the mouse button on the helm. */
     private boolean activelyHeld = false;
+    private boolean syncedOnce = false;
 
     /**
      * A held helm is released by the server if no steer packet arrived for this many ticks. The client sends a
@@ -245,9 +246,6 @@ public class HelmBlockEntity extends BlockEntity {
                         if (be instanceof RudderBlockEntity rudder) {
                             foundRudders++;
                             rudder.setSteeringAngle(angle);
-                            rudder.setChanged();
-                            Level rLvl = rudder.getLevel() != null ? rudder.getLevel() : serverLevel;
-                            rLvl.sendBlockUpdated(rudder.getBlockPos(), rudder.getBlockState(), rudder.getBlockState(), 3);
                         }
                     }
                 }
@@ -265,9 +263,6 @@ public class HelmBlockEntity extends BlockEntity {
                     if (be instanceof RudderBlockEntity rudder) {
                         count++;
                         rudder.setSteeringAngle(angle);
-                        rudder.setChanged();
-                        Level rLvl = rudder.getLevel() != null ? rudder.getLevel() : serverLevel;
-                        rLvl.sendBlockUpdated(rudder.getBlockPos(), rudder.getBlockState(), rudder.getBlockState(), 3);
                     }
                 }
             }
@@ -314,7 +309,10 @@ public class HelmBlockEntity extends BlockEntity {
         // Edited / corrupt NBT must not exceed the physical stop.
         this.targetRudderAngle = Mth.clamp(this.targetRudderAngle, -MAX_RUDDER_ANGLE, MAX_RUDDER_ANGLE);
         this.currentRudderAngle = Mth.clamp(this.currentRudderAngle, -MAX_RUDDER_ANGLE, MAX_RUDDER_ANGLE);
-        this.prevRudderAngle = this.currentRudderAngle;
+        if (!this.syncedOnce || Math.abs(this.currentRudderAngle - this.prevRudderAngle) > 15.0f) {
+            this.prevRudderAngle = this.currentRudderAngle;
+            this.syncedOnce = true;
+        }
     }
 
     @Override
