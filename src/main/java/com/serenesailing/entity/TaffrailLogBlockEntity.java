@@ -117,8 +117,9 @@ public class TaffrailLogBlockEntity extends BlockEntity {
             setChanged();
             level.updateNeighbourForOutputSignal(worldPosition, getBlockState().getBlock());
             level.sendBlockUpdated(worldPosition, getBlockState(), getBlockState(), 3);
-        } else if (Math.abs(this.speedMs - this.prevSpeedMs) > 0.25f && this.tickCount % 10 == 0) {
+        } else if (Math.abs(this.speedMs - this.prevSpeedMs) > 0.10f && this.tickCount % 10 == 0) {
             setChanged();
+            level.sendBlockUpdated(worldPosition, getBlockState(), getBlockState(), 3);
         }
     }
 

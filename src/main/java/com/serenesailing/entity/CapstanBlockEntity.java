@@ -61,6 +61,7 @@ public class CapstanBlockEntity extends BlockEntity {
     private float prevTrailZ = 0.0f;
     /** Throttle counter for server -> client chain sync while winching. */
     private int syncCounter = 0;
+    private int seabedScanCooldown = 0;
 
     public CapstanBlockEntity(BlockPos pos, BlockState state) {
         super(ModBlockEntities.CAPSTAN.get(), pos, state);
@@ -113,9 +114,10 @@ public class CapstanBlockEntity extends BlockEntity {
         return this.chainLength;
     }
 
-    /** True once the dropped anchor has reached the seabed and bites into the bottom. */
+    /** True once the dropped anchor has reached an actual seabed (not bottomless abyss) and bites into the bottom. */
     public boolean isHolding() {
         return this.anchored && this.depthMeasured
+                && this.seabedDepth < (MAX_SEABED_SEARCH - 0.5f)
                 && (this.chainLength >= Math.max(0.5f, this.seabedDepth - 0.4f) || this.seabedDepth <= 0.5f);
     }
 
@@ -153,8 +155,11 @@ public class CapstanBlockEntity extends BlockEntity {
         double overworldY = this.worldPosition.getY();
         float prevSeabedDepth = this.seabedDepth;
         if (!level.isClientSide && this.anchored) {
-            this.seabedDepth = findSeabedDepth();
-            this.depthMeasured = true;
+            if (!isHolding() || --this.seabedScanCooldown <= 0) {
+                this.seabedDepth = findSeabedDepth();
+                this.depthMeasured = true;
+                this.seabedScanCooldown = 10;
+            }
             if (level instanceof ServerLevel serverLevel) {
                 ServerSubLevel subLevel = resolveSubLevel(serverLevel);
                 if (subLevel != null) {
@@ -293,7 +298,7 @@ public class CapstanBlockEntity extends BlockEntity {
         for (int d = 0; d <= MAX_SEABED_SEARCH; d++) {
             int y = scanStartY - d;
             if (y < minBuildY) {
-                return (float) Math.max(0.0, capstanWorldY - minBuildY);
+                return (float) MAX_SEABED_SEARCH;
             }
             scanPos.set(overworldX, y, overworldZ);
             if (!overworldLevel.hasChunkAt(scanPos)) {

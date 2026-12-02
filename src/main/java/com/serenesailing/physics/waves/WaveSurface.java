@@ -59,9 +59,11 @@ public final class WaveSurface {
     private static final double SHAPE_K2 = SHAPE_K * SHAPE_K;
     private static final int SHORE_PROBE_RANGE = 6;
 
-    /** Shore taper depends only on world blocks, so it is cached per column (shared by the client and server). */
-    private record TaperEntry(double taper, long expiresAtTick) {}
+    /** Shore taper and ocean biome multiplier depend only on static world columns, so both are cached together. */
+    private record TaperEntry(double taper, float oceanMult, long expiresAtTick) {}
     private static final ConcurrentHashMap<Long, TaperEntry> TAPER_CACHE = new ConcurrentHashMap<>();
+    private static final ThreadLocal<BlockPos.MutableBlockPos> PROBE_POS = ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
+    private static final ThreadLocal<BlockPos.MutableBlockPos> SHORE_PROBE_POS = ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
     private static final int TAPER_CACHE_TTL_TICKS = 40;
     private static final int TAPER_CACHE_MAX = 8192;
 
@@ -134,7 +136,8 @@ public final class WaveSurface {
         if (level == null || level.dimension() != Level.OVERWORLD) {
             return false;
         }
-        BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos(bx, SEA_LEVEL_BLOCK_Y, bz);
+        BlockPos.MutableBlockPos p = PROBE_POS.get();
+        p.set(bx, SEA_LEVEL_BLOCK_Y, bz);
         if (!level.hasChunkAt(p) || !level.getFluidState(p).is(FluidTags.WATER)) {
             return false;
         }
@@ -142,29 +145,37 @@ public final class WaveSurface {
         return level.getBlockState(p).isAir();
     }
 
+    private static TaperEntry getColumnCache(Level level, int bx, int bz) {
+        long now = level.getGameTime();
+        long key = BlockPos.asLong(bx, 0, bz);
+        TaperEntry cached = TAPER_CACHE.get(key);
+        if (cached != null && now < cached.expiresAtTick() && now >= cached.expiresAtTick() - TAPER_CACHE_TTL_TICKS - 100) {
+            return cached;
+        }
+        double taper = computeShoreTaper(level, bx, bz);
+        BlockPos.MutableBlockPos p = PROBE_POS.get();
+        p.set(bx, SEA_LEVEL_BLOCK_Y + 1, bz);
+        float mult = oceanMultiplier(level, p);
+        TaperEntry entry = new TaperEntry(taper, mult, now + TAPER_CACHE_TTL_TICKS);
+        if (TAPER_CACHE.size() > TAPER_CACHE_MAX) {
+            TAPER_CACHE.clear();
+        }
+        TAPER_CACHE.put(key, entry);
+        return entry;
+    }
+
     /**
      * Approximates the renderer's cached shore-distance taper with 8 bounded ray marches (<= 48 lookups),
      * so physics can taper waves near natural beaches the way the mesh does without the client-only grid.
      */
     public static double shoreTaper(Level level, int bx, int bz) {
-        long now = level.getGameTime();
-        long key = BlockPos.asLong(bx, 0, bz);
-        TaperEntry cached = TAPER_CACHE.get(key);
-        if (cached != null && now < cached.expiresAtTick() && now >= cached.expiresAtTick() - TAPER_CACHE_TTL_TICKS - 5) {
-            return cached.taper();
-        }
-        double taper = computeShoreTaper(level, bx, bz);
-        if (TAPER_CACHE.size() > TAPER_CACHE_MAX) {
-            TAPER_CACHE.clear();
-        }
-        TAPER_CACHE.put(key, new TaperEntry(taper, now + TAPER_CACHE_TTL_TICKS));
-        return taper;
+        return getColumnCache(level, bx, bz).taper();
     }
 
     private static double computeShoreTaper(Level level, int bx, int bz) {
         double bestShore = 99.0;
         double bestObstacle = 99.0;
-        BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos p = SHORE_PROBE_POS.get();
         for (int dx = -1; dx <= 1; dx++) {
             for (int dz = -1; dz <= 1; dz++) {
                 if (dx == 0 && dz == 0) {
@@ -208,7 +219,7 @@ public final class WaveSurface {
                                    double stormIntensity, double windDirX, double windDirZ) {
         double ts = timeTicks * 0.05;
         double base = GerstnerWaveEngine.evaluateWaveOffset(x, z, ts, stormIntensity, windDirX, windDirZ);
-        double chop = new GerstnerWaveEngine.ChopField(stormIntensity, windDirX, windDirZ).offset(x, z, ts);
+        double chop = GerstnerWaveEngine.ChopField.forState(stormIntensity, windDirX, windDirZ).offset(x, z, ts);
         return base + chop;
     }
 
@@ -230,13 +241,15 @@ public final class WaveSurface {
         GerstnerWaveEngine.DimensionWaveState state = GerstnerWaveEngine.getDimensionState(level);
         state.update(level, level.getGameTime()); // idempotent per tick
         double storm = state.smoothedStormIntensity;
-        if (storm < MIN_STORM_INTENSITY) {
+        if (storm < MIN_STORM_INTENSITY || GerstnerWaveEngine.getActiveWaveScale(storm) < 1.0e-4) {
+            return 0.0;
+        }
+        TaperEntry col = getColumnCache(level, bx, bz);
+        if (col.taper() <= 1.0e-4) {
             return 0.0;
         }
         double h = rawOffset(x, z, timeTicks, storm, state.smoothedWindDirX, state.smoothedWindDirZ);
-        h *= oceanMultiplier(level, new BlockPos(bx, SEA_LEVEL_BLOCK_Y + 1, bz));
-        h *= shoreTaper(level, bx, bz);
-        return shape(h);
+        return shape(h * col.oceanMult()) * col.taper();
     }
 
     /** Exact surface Y at {@code (x, z)}; {@code partialTick} in [0,1]. */
@@ -275,7 +288,8 @@ public final class WaveSurface {
         if (y < SEA_LEVEL_BLOCK_Y - ZONE_BELOW || y > SEA_LEVEL_BLOCK_Y + ZONE_ABOVE) {
             return false;
         }
-        if (GerstnerWaveEngine.getDimensionState(level).smoothedStormIntensity < MIN_STORM_INTENSITY) {
+        double storm = GerstnerWaveEngine.getDimensionState(level).smoothedStormIntensity;
+        if (storm < MIN_STORM_INTENSITY || GerstnerWaveEngine.getActiveWaveScale(storm) < 1.0e-4) {
             return false;
         }
         return isWaveColumn(level, Mth.floor(entity.getX()), Mth.floor(entity.getZ()));

@@ -41,8 +41,8 @@ public abstract class EntityWaveFluidMixin {
             return;
         }
         Entity self = (Entity) (Object) this;
-        // Standing on a Sable deck / dock / the seabed is not swimming, whatever the crest below is doing.
-        if (self.onGround() || !WaveSurface.isEntityInWaveZone(self)) {
+        // Standing on a deck/seabed or completely underwater below sea level needs no surface wave evaluation.
+        if (self.onGround() || self.getBoundingBox().maxY < 61.5 || !WaveSurface.isEntityInWaveZone(self)) {
             return;
         }
         // The sea cannot reach this entity: it is inside a dry hold. Leave whatever the hold logic decided.
@@ -85,7 +85,7 @@ public abstract class EntityWaveFluidMixin {
             return;
         }
         Entity self = (Entity) (Object) this;
-        if (self.onGround() || !WaveSurface.isEntityInWaveZone(self)) {
+        if (self.onGround() || self.getBoundingBox().maxY < 61.5 || !WaveSurface.isEntityInWaveZone(self)) {
             return;
         }
         if (HoldRegistry.anyActive(self.level())
@@ -101,7 +101,7 @@ public abstract class EntityWaveFluidMixin {
     @Inject(method = "getEyeInFluidType", at = @At("RETURN"), cancellable = true, require = 1)
     private void serenesailing$waveEyeInFluidType(CallbackInfoReturnable<FluidType> cir) {
         Entity self = (Entity) (Object) this;
-        if (self.onGround() || !WaveSurface.isEntityInWaveZone(self)) {
+        if (self.onGround() || self.getBoundingBox().maxY < 61.5 || !WaveSurface.isEntityInWaveZone(self)) {
             return;
         }
         if (HoldRegistry.anyActive(self.level())

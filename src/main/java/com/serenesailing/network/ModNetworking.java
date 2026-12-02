@@ -11,7 +11,7 @@ import net.neoforged.neoforge.network.registration.PayloadRegistrar;
  * Network bootstrap: registers all Serene Sailing payloads on the mod event
  * bus during NeoForge's payload-handlers registration phase.
  */
-@EventBusSubscriber(modid = SereneSailing.MOD_ID, bus = EventBusSubscriber.Bus.MOD)
+@EventBusSubscriber(modid = SereneSailing.MOD_ID)
 public final class ModNetworking {
 
     /** Protocol version for the payload set - bump on wire-format changes. */

@@ -60,6 +60,7 @@ public class HelmBlockEntity extends BlockEntity {
     public static final int HOLD_HEARTBEAT_TICKS = 10;
     /** Server game time of the last accepted steer packet. */
     private long lastInputGameTime = Long.MIN_VALUE;
+    private int springSyncCounter = 0;
 
     public HelmBlockEntity(BlockPos pos, BlockState state) {
         super(ModBlockEntities.HELM.get(), pos, state);
@@ -110,14 +111,18 @@ public class HelmBlockEntity extends BlockEntity {
         if (Float.isNaN(rudderAngle) || Float.isInfinite(rudderAngle)) {
             rudderAngle = 0.0f;
         }
-        this.targetRudderAngle = Mth.clamp(rudderAngle, -MAX_RUDDER_ANGLE, MAX_RUDDER_ANGLE);
+        float clamped = Mth.clamp(rudderAngle, -MAX_RUDDER_ANGLE, MAX_RUDDER_ANGLE);
+        boolean stateChanged = Math.abs(clamped - this.targetRudderAngle) > 0.01f || this.activelyHeld != held;
+        this.targetRudderAngle = clamped;
         this.activelyHeld = held;
         if (level != null) {
             this.lastInputGameTime = level.getGameTime();
         }
-        setChanged();
-        if (level != null && !level.isClientSide) {
-            level.sendBlockUpdated(worldPosition, getBlockState(), getBlockState(), 3);
+        if (stateChanged) {
+            setChanged();
+            if (level != null && !level.isClientSide) {
+                level.sendBlockUpdated(worldPosition, getBlockState(), getBlockState(), 3);
+            }
         }
     }
 
@@ -189,12 +194,14 @@ public class HelmBlockEntity extends BlockEntity {
             this.currentRudderAngle = 0.0f;
         }
 
-        // Server-side: propagate angle to rudders & physics when the angle changes
+        // Server-side: propagate angle to rudders & physics when the angle changes; throttle passive spring packets
         if (level != null && !level.isClientSide) {
             if (Math.abs(this.currentRudderAngle - prevAngle) > 0.01f) {
                 propagateSteeringAngle(this.currentRudderAngle);
-                setChanged();
-                level.sendBlockUpdated(worldPosition, getBlockState(), getBlockState(), 3);
+                if (this.activelyHeld || this.currentRudderAngle == 0.0f || (++this.springSyncCounter % 3 == 0)) {
+                    setChanged();
+                    level.sendBlockUpdated(worldPosition, getBlockState(), getBlockState(), 3);
+                }
             }
         }
     }

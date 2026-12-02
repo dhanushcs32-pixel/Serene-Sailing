@@ -127,6 +127,8 @@ public class ClientWaveRenderer {
     private static float[][] scratchVertFinalY = new float[0][0];
     private static float[][] scratchVertLight = new float[0][0];
     private static int[][] scratchVertPackedLight = new int[0][0];
+    private static final boolean[][] SCRATCH_SUB_CULLED = new boolean[6][6];
+    private static int lastUnloadedChunkCount = 0;
 
     private static int cachedCenterX = Integer.MIN_VALUE;
     private static int cachedCenterZ = Integer.MIN_VALUE;
@@ -187,7 +189,8 @@ public class ClientWaveRenderer {
         int camBlockX = Mth.floor(camX);
         int camBlockZ = Mth.floor(camZ);
 
-        if (lastCacheUpdateTick >= 0L && gameTime >= lastCacheUpdateTick
+        if (lastUnloadedChunkCount == 0
+                && lastCacheUpdateTick >= 0L && gameTime >= lastCacheUpdateTick
                 && gameTime - lastCacheUpdateTick < 15L
                 && Math.abs(camBlockX - cachedCenterX) < 4
                 && Math.abs(camBlockZ - cachedCenterZ) < 4) {
@@ -208,6 +211,7 @@ public class ClientWaveRenderer {
         int minChunkZ = startZ >> 4;
         int maxChunkZ = (startZ + cachedGridDim * CELL_STEP) >> 4;
 
+        int unloadedChunks = 0;
         for (int cx = minChunkX; cx <= maxChunkX; cx++) {
             for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
                 boolean chunkLoaded = level.getChunkSource().hasChunk(cx, cz);
@@ -218,6 +222,7 @@ public class ClientWaveRenderer {
                 int cellMaxZ = Math.min(cachedGridDim - 1, (((cz << 4) + 15) - startZ) / CELL_STEP);
 
                 if (!chunkLoaded) {
+                    unloadedChunks++;
                     for (int gx = cellMinX; gx <= cellMaxX; gx++) {
                         for (int gz = cellMinZ; gz <= cellMaxZ; gz++) {
                             isWaterSurface[gx][gz] = false;
@@ -384,6 +389,7 @@ public class ClientWaveRenderer {
                 }
             }
         }
+        lastUnloadedChunkCount = unloadedChunks;
     }
 
     /**
@@ -502,7 +508,8 @@ public class ClientWaveRenderer {
 
         GerstnerWaveEngine.DimensionWaveState waveState = GerstnerWaveEngine.getDimensionState(level);
         double stormIntensity = waveState.smoothedStormIntensity;
-        if (stormIntensity < 0.04) {
+        GerstnerWaveEngine.refreshLocalScales();
+        if (stormIntensity < 0.04 || GerstnerWaveEngine.getActiveWaveScale(stormIntensity) < 1.0e-4) {
             return;
         }
 
@@ -520,9 +527,9 @@ public class ClientWaveRenderer {
 
         double renderTime = (gameTime + partialTick) * 0.05;
 
-        // Short-period chop harmonics now live in GerstnerWaveEngine so the physics evaluates the same surface.
-        final GerstnerWaveEngine.ChopField chopField =
-                new GerstnerWaveEngine.ChopField(stormIntensity, windDirX, windDirZ);
+        // Precomputed complex-phasor evaluator for both Gerstner swells and short-period chop (~194x fewer trig calls).
+        final GerstnerWaveEngine.GridEvaluator gridEval =
+                new GerstnerWaveEngine.GridEvaluator(stormIntensity, windDirX, windDirZ, renderTime, CELL_STEP);
 
         // The mesh is centred on the SAME mean plane physics uses (WaveSurface.MEAN_WATER_Y = 62.905: vanilla's 62.8889
         // top face plus a 16 mm anti-z-fight bias). The old +0.18..+0.40 "elevation boost" lifted the whole sea above the
@@ -726,6 +733,7 @@ public class ClientWaveRenderer {
 
         for (int vi = 0; vi < vertDim; vi++) {
             double vx = startX + vi * CELL_STEP;
+            gridEval.beginRow(vx, startZ);
             for (int vj = 0; vj < vertDim; vj++) {
                 double vz = startZ + vj * CELL_STEP;
 
@@ -749,14 +757,18 @@ public class ClientWaveRenderer {
                         waterCount++;
                     }
                 }
-                vertPackedLight[vi][vj] = waterCount > 0
-                        ? LightTexture.pack(blockSum / waterCount, skySum / waterCount)
-                        : LightTexture.FULL_SKY;
+                if (waterCount == 0) {
+                    vertPackedLight[vi][vj] = LightTexture.FULL_SKY;
+                    waveOffset[vi][vj] = 0.0f;
+                    vertFinalY[vi][vj] = PINNED_WATER_Y;
+                    gridEval.stepZ();
+                    continue;
+                }
+                vertPackedLight[vi][vj] = LightTexture.pack(blockSum / waterCount, skySum / waterCount);
 
-                // Un-clamped continuous Gerstner + Trochoidal wave displacement for EVERY vertex
-                double baseWave = GerstnerWaveEngine.evaluateWaveOffset(
-                        vx, vz, renderTime, stormIntensity, windDirX, windDirZ);
-                double h = baseWave + chopField.offset(vx, vz, renderTime);
+                // Un-clamped continuous Gerstner + Trochoidal + Chop wave displacement for water-adjacent vertices
+                double h = gridEval.sampleCurrent();
+                gridEval.stepZ();
 
                 // Smoothly interpolate Ocean & Deep Ocean 1.25x swell boost from adjacent cells
                 float b00 = (vi > 0 && vj > 0) ? cachedBiomeMultiplier[vi - 1][vj - 1] : 1.0f;
@@ -768,28 +780,25 @@ public class ClientWaveRenderer {
 
                 // Subtle physical wave crest lift inside active beach breakers
                 float sDist = vertShoreDist[vi][vj];
+                float surfLift = 0.0f;
                 if (sDist <= 4.4f) {
-                    float surfRibbon = evaluateBeachSurfRibbon(vx, vz, sDist, renderTime);
-                    h += 0.065f * surfRibbon;
+                    surfLift = 0.065f * evaluateBeachSurfRibbon(vx, vz, sDist, renderTime);
                 }
 
-                // Raw un-clamped waveOffset populated for EVERY vertex for smooth tear-free slope normals
-                waveOffset[vi][vj] = (float) h;
-
                 if (!isWorldWaterInterior[vi][vj]) {
+                    waveOffset[vi][vj] = 0.0f;
                     vertFinalY[vi][vj] = PINNED_WATER_Y;
                     continue; // Pinned boundary vertex on overworld shoreline/dock
                 }
 
                 // Smooth 16-block edge taper: flattens waves flush onto untouched vanilla water at the grid border
-                // instead of fading alpha out (eliminates the circular seam).
                 int edgeDist = Math.min(Math.min(vi, cachedGridDim - vi), Math.min(vj, cachedGridDim - vj));
                 float edgeFade = Mth.clamp(edgeDist / 16.0f, 0.0f, 1.0f);
                 edgeFade = edgeFade * edgeFade * (3.0f - 2.0f * edgeFade);
 
-                // Smooth shoreline taper: tapers both elevation boost and wave displacement to 0 at shore
+                // Smooth shoreline taper: tapers wave displacement cleanly to 0.0 at beaches
                 float shoreTaper = Mth.clamp((sDist - 0.5f) / 5.5f, 0.0f, 1.0f);
-                shoreTaper = shoreTaper * shoreTaper * (3.0f - 2.0f * shoreTaper); // smoothstep
+                shoreTaper = shoreTaper * shoreTaper * (3.0f - 2.0f * shoreTaper);
 
                 // Smooth obstacle taper around wooden docks, piers, and walls (calms harbor slips cleanly).
                 float o00 = (vi > 0 && vj > 0) ? cachedObstacleDist[vi - 1][vj - 1] : 0.0f;
@@ -801,15 +810,15 @@ public class ClientWaveRenderer {
                 obstacleTaper = obstacleTaper * obstacleTaper * (3.0f - 2.0f * obstacleTaper);
                 float combinedTaper = Math.min(shoreTaper, obstacleTaper);
 
-                // Same smooth floor the physics applies (WaveSurface.shape): the mesh never dips below vanilla's
-                // own flat water face, so no trough is hidden behind it while a boat floats in it.
-                float shapedH = (float) WaveSurface.shape(h * combinedTaper) * edgeFade;
-                // Gently attenuate extreme wave crest spikes by at most 30% near vessels while maintaining natural base elevation
+                // Exact match to WaveSurface.offset(): shape(h) * taper vanishes to 0.0 at docks/beaches (no 6 cm lip).
+                float shapedH = ((float) WaveSurface.shape(h) * combinedTaper + surfLift) * edgeFade;
                 float smoothHullFeather = vertHullFeather[vi][vj];
                 if (smoothHullFeather < 1.0f) {
                     shapedH *= Mth.lerp(smoothHullFeather, 0.70f, 1.0f);
                 }
-                float openWaterY = Mth.lerp(edgeFade, PINNED_WATER_Y, (float) WaveSurface.MEAN_WATER_Y) + shapedH;
+                // Store rendered height so slope shading and storm foam vanish cleanly at docks and the grid border.
+                waveOffset[vi][vj] = shapedH;
+                float openWaterY = Mth.lerp(edgeFade * combinedTaper, PINNED_WATER_Y, (float) WaveSurface.MEAN_WATER_Y) + shapedH;
 
                 vertFinalY[vi][vj] = openWaterY;
             }
@@ -851,8 +860,11 @@ public class ClientWaveRenderer {
         RenderSystem.enableDepthTest();
         RenderSystem.depthMask(false);
         RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
-        // Above water, cull backfaces just like vanilla water so tall crests never double up into hollow domes.
-        if (camPos.y >= PINNED_WATER_Y) {
+        // Above the local wave surface, cull backfaces so tall crests never double up into hollow domes;
+        // inside or beneath a wave crest, disable culling so the wave surface overhead remains visible.
+        double camWaveY = WaveSurface.MEAN_WATER_Y
+                + WaveSurface.offset(level, camPos.x, camPos.z, gameTime + (double) partialTick);
+        if (camPos.y >= camWaveY + 0.15) {
             RenderSystem.enableCull();
         } else {
             RenderSystem.disableCull();
@@ -954,7 +966,7 @@ public class ClientWaveRenderer {
                 } else {
                     // 4x4 (0.25-block) sub-cell clipping in ship-local coordinates: terminates waves inside the solid
                     // hull wall thickness at any ship yaw/offset, preventing both interior wave bleed and exterior pockets.
-                    final boolean[][] subCulled = new boolean[6][6];
+                    final boolean[][] subCulled = SCRATCH_SUB_CULLED;
                     for (int sx = -1; sx <= 4; sx++) {
                         final float fx = Mth.clamp((sx + 0.5f) * 0.25f, 0.0f, 1.0f);
                         for (int sz = -1; sz <= 4; sz++) {
@@ -1141,9 +1153,9 @@ public class ClientWaveRenderer {
         float nz = -dh_dz / normLen;
 
         float dot = nx * lightDirX + ny * lightDirY + nz * lightDirZ;
-        // At night or in darkness, directional slope highlight fades out so waves don't glow in pitch black
+        // Center slope shading around flat-water normal (dot == lightDirY -> 1.0f) so flat border/harbor water matches vanilla 1:1.
         float lightRatio = Mth.clamp(lightFactor * 1.5f, 0.0f, 1.0f);
-        float rawSlope = Mth.clamp(0.85f + 0.30f * dot, 0.72f, 1.18f);
+        float rawSlope = Mth.clamp(1.0f + 0.55f * (dot - lightDirY), 0.75f, 1.18f);
         float slopeFactor = Mth.lerp(lightRatio, 1.0f, rawSlope);
 
         // At night (skyDarken < 0.5f), reduce slopeFactor contrast to 1.0f (flat shading matching vanilla water)
@@ -1195,7 +1207,7 @@ public class ClientWaveRenderer {
         }
 
         double stormIntensity = waveState.smoothedStormIntensity;
-        if (stormIntensity < 0.10) {
+        if (stormIntensity < 0.10 || GerstnerWaveEngine.getActiveWaveScale(stormIntensity) < 1.0e-4) {
             return;
         }
 
@@ -1252,9 +1264,8 @@ public class ClientWaveRenderer {
                         shoreDirZ = windDirZ;
                     }
 
-                    double baseWave = GerstnerWaveEngine.evaluateWaveOffset(
-                            sampleX, sampleZ, timeSeconds, stormIntensity, windDirX, windDirZ);
-                    double crestY = 62.93 + Math.max(0.0, baseWave + 0.06);
+                    double surfWave = WaveSurface.offset(level, sampleX, sampleZ, gameTime);
+                    double crestY = WaveSurface.MEAN_WATER_Y + surfWave + 0.05;
 
                     double vx = shoreDirX * 0.05 + (random.nextDouble() - 0.5) * 0.02;
                     double vy = 0.02 + random.nextDouble() * 0.03;
@@ -1270,13 +1281,20 @@ public class ClientWaveRenderer {
                 }
             }
 
-            // Zone B: Open-Ocean Whitecap Crest Particles
-            double waveOffset = GerstnerWaveEngine.evaluateWaveOffset(
-                    sampleX, sampleZ, timeSeconds, stormIntensity, windDirX, windDirZ);
-            double peakThreshold = stormIntensity > 0.5 ? 0.35 : 0.24;
+            // Zone B: Open-Ocean Whitecap Crest Particles (skip docks, enclosed ship holds, and flat sheltered water)
+            if (cachedGridDim > 0 && gx >= 0 && gx < cachedGridDim && gz >= 0 && gz < cachedGridDim
+                    && !isWaterSurface[gx][gz]) {
+                continue;
+            }
+            if (HoldRegistry.anyActive(level)
+                    && HoldRegistry.isOverDryHold(level, new Vec3(sampleX, WaveSurface.MEAN_WATER_Y, sampleZ))) {
+                continue;
+            }
+            double waveOffset = WaveSurface.offset(level, sampleX, sampleZ, gameTime);
+            double peakThreshold = stormIntensity > 0.5 ? 0.45 : 0.32;
 
             if (waveOffset > peakThreshold) {
-                double crestY = SEA_LEVEL_WATER_SURFACE + waveOffset;
+                double crestY = WaveSurface.MEAN_WATER_Y + waveOffset;
                 double driftSpeed = 0.06 + stormIntensity * 0.12;
                 double vx = windDirX * driftSpeed + (random.nextDouble() - 0.5) * 0.05;
                 double vy = 0.04 + random.nextDouble() * 0.05;
@@ -1327,8 +1345,17 @@ public class ClientWaveRenderer {
             Vector3d prevPos = lastShipPos.put(subLevel, currentPos);
             double speed = prevPos != null ? prevPos.distance(currentPos) : 0.0;
 
-            Vector3d forwardWorld = new Vector3d(0.0, 0.0, -1.0).rotate(orientation);
-            forwardWorld.y = 0.0;
+            Vector3d forwardWorld;
+            if (prevPos != null && speed > 0.04) {
+                forwardWorld = new Vector3d(currentPos.x - prevPos.x, 0.0, currentPos.z - prevPos.z);
+                if (forwardWorld.lengthSquared() < 1.0e-6) {
+                    forwardWorld = new Vector3d(0.0, 0.0, -1.0).rotate(orientation);
+                    forwardWorld.y = 0.0;
+                }
+            } else {
+                forwardWorld = new Vector3d(0.0, 0.0, -1.0).rotate(orientation);
+                forwardWorld.y = 0.0;
+            }
             if (forwardWorld.lengthSquared() < 1.0e-4) {
                 continue;
             }
@@ -1336,19 +1363,24 @@ public class ClientWaveRenderer {
 
             Vector3d starboardWorld = new Vector3d(forwardWorld).cross(0.0, 1.0, 0.0).normalize();
 
-            double hullLength = bounds.maxX() - bounds.minX();
-            double hullBeam = bounds.maxZ() - bounds.minZ();
+            LevelPlot plot = subLevel.getPlot();
+            BoundingBox3ic plotBox = plot != null ? plot.getBoundingBox() : null;
+            double hullLength = plotBox != null ? (plotBox.maxX() - plotBox.minX() + 1) : (bounds.maxX() - bounds.minX());
+            double hullBeam = plotBox != null ? (plotBox.maxZ() - plotBox.minZ() + 1) : (bounds.maxZ() - bounds.minZ());
             double halfLength = Math.max(hullLength, hullBeam) * 0.45;
             double halfBeam = Math.min(hullLength, hullBeam) * 0.35;
 
             Vector3d bowPos = new Vector3d(shipPos.x(), SEA_LEVEL_WATER_SURFACE, shipPos.z())
                     .add(new Vector3d(forwardWorld).mul(halfLength));
 
-            double bowWaveOffset = GerstnerWaveEngine.evaluateWaveOffset(
-                    bowPos.x, bowPos.z, timeSeconds, stormIntensity, windDirX, windDirZ);
+            // Skip bow spray for beached ships on dry land.
+            if (!WaveSurface.isWaveColumn(level, Mth.floor(bowPos.x), Mth.floor(bowPos.z))) {
+                continue;
+            }
+            double bowWaveOffset = WaveSurface.offset(level, bowPos.x, bowPos.z, gameTime);
 
             boolean isMoving = speed > 0.05;
-            boolean hasWaveAgainstHull = bowWaveOffset > 0.15 || stormIntensity > 0.35;
+            boolean hasWaveAgainstHull = bowWaveOffset > 0.15;
 
             if (isMoving || hasWaveAgainstHull) {
                 double sprayY = SEA_LEVEL_WATER_SURFACE + Math.max(0.0, bowWaveOffset);
@@ -1406,6 +1438,8 @@ public class ClientWaveRenderer {
      * test and is replaced 1:1 by the single Gerstner wave surface, while ship holds stay untouched for Sable occlusion.
      */
     private static void renderVanillaWaterCuller(Matrix4f viewPose, Vec3 camPos, float partialTick) {
+        // Above water only: from underwater looking up, a depth barrier at 62.8845 would sit in front of the
+        // Gerstner wave mesh (62.905..65.0) and depth-cull the entire wave surface overhead.
         if (camPos.y < VANILLA_WATER_CULL_Y + 0.005 || camPos.y > 115.0) {
             return;
         }
@@ -1413,7 +1447,8 @@ public class ClientWaveRenderer {
         if (mc.level == null || mc.level.dimension() != Level.OVERWORLD) {
             return;
         }
-        if (GerstnerWaveEngine.getDimensionState(mc.level).smoothedStormIntensity < 0.04) {
+        final double storm = GerstnerWaveEngine.getDimensionState(mc.level).smoothedStormIntensity;
+        if (storm < 0.04 || GerstnerWaveEngine.getActiveWaveScale(storm) < 1.0e-4) {
             return;
         }
         // Keep ACTIVE_HOLDS fresh even when holdDepthPlaneMode == OFF.
@@ -1436,8 +1471,10 @@ public class ClientWaveRenderer {
             for (int gx = 0; gx < cachedGridDim; gx++) {
                 final double wx0 = startX + gx * CELL_STEP;
                 final double wx1 = wx0 + CELL_STEP;
-                for (int gz = 0; gz < cachedGridDim; gz++) {
+                int gz = 0;
+                while (gz < cachedGridDim) {
                     if (!isWaterSurface[gx][gz]) {
+                        gz++;
                         continue;
                     }
                     final double wz0 = startZ + gz * CELL_STEP;
@@ -1456,11 +1493,22 @@ public class ClientWaveRenderer {
                                 addDepthVertex(buffer, viewPose, swx1 - camPos.x, y, swz0 - camPos.z);
                             }
                         }
+                        gz++;
                     } else {
+                        int runEnd = gz + 1;
+                        while (runEnd < cachedGridDim && isWaterSurface[gx][runEnd]) {
+                            double rwz = startZ + runEnd * CELL_STEP;
+                            if (hasHolds && isCellNearAnyHold(holds, wx0, wx1, rwz, rwz + CELL_STEP)) {
+                                break;
+                            }
+                            runEnd++;
+                        }
+                        double runWz1 = startZ + runEnd * CELL_STEP;
                         addDepthVertex(buffer, viewPose, wx0 - camPos.x, y, wz0 - camPos.z);
-                        addDepthVertex(buffer, viewPose, wx0 - camPos.x, y, wz1 - camPos.z);
-                        addDepthVertex(buffer, viewPose, wx1 - camPos.x, y, wz1 - camPos.z);
+                        addDepthVertex(buffer, viewPose, wx0 - camPos.x, y, runWz1 - camPos.z);
+                        addDepthVertex(buffer, viewPose, wx1 - camPos.x, y, runWz1 - camPos.z);
                         addDepthVertex(buffer, viewPose, wx1 - camPos.x, y, wz0 - camPos.z);
+                        gz = runEnd;
                     }
                 }
             }
@@ -1761,18 +1809,14 @@ public class ClientWaveRenderer {
             hold.pose = pose;
             final double ly = hold.basis.localY(PLANE_UPPER_Y, env.centerX(), env.centerZ());
             final double x0 = env.minX(), x1 = env.maxX() + 1.0, z0 = env.minZ(), z1 = env.maxZ() + 1.0;
-            double mnX = Double.POSITIVE_INFINITY, mxX = Double.NEGATIVE_INFINITY;
-            double mnZ = Double.POSITIVE_INFINITY, mxZ = Double.NEGATIVE_INFINITY;
-            for (double cx : new double[]{x0, x1}) {
-                for (double cz : new double[]{z0, z1}) {
-                    final double wx = hold.basis.worldX(cx, ly, cz);
-                    final double wz = hold.basis.worldZ(cx, ly, cz);
-                    if (wx < mnX) mnX = wx;
-                    if (wx > mxX) mxX = wx;
-                    if (wz < mnZ) mnZ = wz;
-                    if (wz > mxZ) mxZ = wz;
-                }
-            }
+            final double wx00 = hold.basis.worldX(x0, ly, z0), wz00 = hold.basis.worldZ(x0, ly, z0);
+            final double wx10 = hold.basis.worldX(x1, ly, z0), wz10 = hold.basis.worldZ(x1, ly, z0);
+            final double wx01 = hold.basis.worldX(x0, ly, z1), wz01 = hold.basis.worldZ(x0, ly, z1);
+            final double wx11 = hold.basis.worldX(x1, ly, z1), wz11 = hold.basis.worldZ(x1, ly, z1);
+            final double mnX = Math.min(Math.min(wx00, wx10), Math.min(wx01, wx11));
+            final double mxX = Math.max(Math.max(wx00, wx10), Math.max(wx01, wx11));
+            final double mnZ = Math.min(Math.min(wz00, wz10), Math.min(wz01, wz11));
+            final double mxZ = Math.max(Math.max(wz00, wz10), Math.max(wz01, wz11));
             hold.minWX = mnX - 1.0;
             hold.maxWX = mxX + 1.0;
             hold.minWZ = mnZ - 1.0;

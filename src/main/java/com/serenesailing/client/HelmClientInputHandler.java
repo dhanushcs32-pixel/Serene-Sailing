@@ -36,7 +36,7 @@ import org.lwjgl.glfw.GLFW;
  * directly drives the steering angle. The camera is dynamically anchored relative
  * to the ship's coordinate frame with zero snapping on release.</p>
  */
-@EventBusSubscriber(modid = SereneSailing.MOD_ID, value = Dist.CLIENT, bus = EventBusSubscriber.Bus.GAME)
+@EventBusSubscriber(modid = SereneSailing.MOD_ID, value = Dist.CLIENT)
 public class HelmClientInputHandler {
 
     // ---- Client steering state ----------------------------------------------
@@ -99,7 +99,7 @@ public class HelmClientInputHandler {
             if (mc.hitResult instanceof BlockHitResult blockHit
                     && blockHit.getType() == HitResult.Type.BLOCK) {
                 BlockPos pos = blockHit.getBlockPos();
-                if (mc.level.getBlockState(pos).getBlock() instanceof HelmBlock) {
+                if (isHelmBlock(mc, pos)) {
                     isSteeringHelm = true;
                     activeHelmPos = pos;
                     sendCooldown = 0;
@@ -112,7 +112,8 @@ public class HelmClientInputHandler {
                     lockedYaw = mc.player.getYRot();
 
                     // Initialize accumulated rudder from the block entity's current state
-                    if (mc.level.getBlockEntity(pos) instanceof HelmBlockEntity helm) {
+                    HelmBlockEntity helm = findHelmBlockEntity(mc, pos);
+                    if (helm != null) {
                         accumulatedRudder = helm.getTargetRudderAngle();
                     } else {
                         accumulatedRudder = 0.0f;
@@ -161,7 +162,8 @@ public class HelmClientInputHandler {
         accumulatedRudder = Mth.clamp(accumulatedRudder + (float) (dx * sensitivity), -35.0f, 35.0f);
 
         // 2. Directly update client-side prediction on the targeted block entity for 60+ FPS responsiveness
-        if (mc.level.getBlockEntity(activeHelmPos) instanceof HelmBlockEntity helm) {
+        HelmBlockEntity helm = findHelmBlockEntity(mc, activeHelmPos);
+        if (helm != null) {
             helm.setTargetRudderAngleClient(accumulatedRudder);
         }
 
@@ -268,8 +270,10 @@ public class HelmClientInputHandler {
         }
         if (mc.player != null && isSteeringHelm) {
             mc.player.setYRot(lockedYaw);
+            mc.player.yRotO = lockedYaw;
             mc.player.setYHeadRot(lockedYaw);
             mc.player.setXRot(lockedPitch);
+            mc.player.xRotO = lockedPitch;
         }
 
         isSteeringHelm = false;
@@ -312,6 +316,38 @@ public class HelmClientInputHandler {
             }
         }
         return 0.0f;
+    }
+
+    private static boolean isHelmBlock(Minecraft mc, BlockPos pos) {
+        if (mc.level == null || pos == null) return false;
+        if (mc.level.getBlockState(pos).getBlock() instanceof HelmBlock) return true;
+        try {
+            SubLevelContainer container = SubLevelContainer.getContainer(mc.level);
+            if (container instanceof ClientSubLevelContainer clientContainer) {
+                LevelPlot plot = clientContainer.getPlot(new ChunkPos(pos));
+                if (plot != null && plot.getSubLevel() instanceof ClientSubLevel csl
+                        && csl.getLevel().getBlockState(pos).getBlock() instanceof HelmBlock) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static HelmBlockEntity findHelmBlockEntity(Minecraft mc, BlockPos pos) {
+        if (mc.level == null || pos == null) return null;
+        if (mc.level.getBlockEntity(pos) instanceof HelmBlockEntity helm) return helm;
+        try {
+            SubLevelContainer container = SubLevelContainer.getContainer(mc.level);
+            if (container instanceof ClientSubLevelContainer clientContainer) {
+                LevelPlot plot = clientContainer.getPlot(new ChunkPos(pos));
+                if (plot != null && plot.getSubLevel() instanceof ClientSubLevel csl
+                        && csl.getLevel().getBlockEntity(pos) instanceof HelmBlockEntity helm) {
+                    return helm;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     private static float getSubLevelYaw(ClientSubLevel csl) {

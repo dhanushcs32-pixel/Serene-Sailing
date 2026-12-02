@@ -684,6 +684,11 @@ public final class HoldRegistry {
      * to call for every block change.
      */
     public static void markDirty(Level level, BlockPos pos) {
+        // Sable plots live outside the vanilla +-30M world border; skip regular terrain updates with zero allocations.
+        if (pos.getX() > -30_000_000 && pos.getX() < 30_000_000
+                && pos.getZ() > -30_000_000 && pos.getZ() < 30_000_000) {
+            return;
+        }
         final HoldRegistry registry = INSTANCES.get(level);
         if (registry == null || registry.entries.isEmpty()) {
             return;

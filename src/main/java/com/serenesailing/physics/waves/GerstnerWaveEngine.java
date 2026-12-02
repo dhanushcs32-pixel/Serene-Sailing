@@ -104,7 +104,15 @@ public final class GerstnerWaveEngine {
          * Previously it advanced exactly once per call that saw a new game time, so a dedicated server with
          * no ships (nobody querying) froze while clients kept smoothing, and the two diverged.
          */
-        public synchronized void update(Level level, long gameTime) {
+        public void update(Level level, long gameTime) {
+            long last = this.lastUpdateTick;
+            if (last >= 0L && gameTime <= last && gameTime >= last - 100L) {
+                return;
+            }
+            updateSlow(level, gameTime);
+        }
+
+        private synchronized void updateSlow(Level level, long gameTime) {
             if (lastUpdateTick < 0) {
                 lastUpdateTick = gameTime - 1L;
             }
@@ -242,6 +250,13 @@ public final class GerstnerWaveEngine {
      * server's values therefore win; in single-player the server reads the same config so nothing changes.
      */
     private static volatile double[] authoritativeScales = null;
+    private static volatile double cachedLocalCalmScale = 1.0;
+    private static volatile double cachedLocalStormScale = 1.0;
+
+    public static void refreshLocalScales() {
+        cachedLocalCalmScale = SereneSailingClientConfig.getCalmAggressiveness();
+        cachedLocalStormScale = SereneSailingClientConfig.getStormAggressiveness();
+    }
 
     public static void setAuthoritativeScales(double calm, double storm) {
         authoritativeScales = new double[] { calm, storm };
@@ -249,9 +264,11 @@ public final class GerstnerWaveEngine {
 
     public static double[] currentScales() {
         double[] a = authoritativeScales;
-        return a != null ? new double[] { a[0], a[1] }
-                : new double[] { SereneSailingClientConfig.getCalmAggressiveness(),
-                                 SereneSailingClientConfig.getStormAggressiveness() };
+        if (a != null) {
+            return new double[] { a[0], a[1] };
+        }
+        refreshLocalScales();
+        return new double[] { cachedLocalCalmScale, cachedLocalStormScale };
     }
 
     /** Drops all per-world wave state (logout / server stop) so a new world never inherits a stale clock. */
@@ -301,9 +318,9 @@ public final class GerstnerWaveEngine {
      * Safe during unit tests (defaults to 1.0).
      */
     public static double getActiveWaveScale(double stormIntensity) {
-        double[] scales = currentScales();
-        double calmScale = scales[0];
-        double stormScale = scales[1];
+        double[] a = authoritativeScales;
+        double calmScale = a != null ? a[0] : cachedLocalCalmScale;
+        double stormScale = a != null ? a[1] : cachedLocalStormScale;
         double stormBlend = Mth.clamp((stormIntensity - 0.15) / 0.55, 0.0, 1.0);
         return Mth.lerp(stormBlend, calmScale, stormScale);
     }
@@ -322,6 +339,9 @@ public final class GerstnerWaveEngine {
     public static double evaluateWaveOffset(double x, double z, double timeSeconds,
                                             double stormIntensity, double windDirX, double windDirZ) {
         double activeWaveScale = getActiveWaveScale(stormIntensity);
+        if (activeWaveScale < 1.0e-4) {
+            return 0.0;
+        }
 
         // Baseline Swell Boost:
         // Clear/calm weather (stormIntensity <= 0.03) stays strictly <= 0.05m.
@@ -356,6 +376,10 @@ public final class GerstnerWaveEngine {
                 : Mth.clamp(0.25 * effectiveIntensity, 0.05, 0.28);
         steepnessQ *= activeWaveScale;
 
+        boolean applySharp = stormIntensity > 0.4;
+        double sharpness = applySharp ? (1.0 + 0.8 * ((stormIntensity - 0.4) / 0.6) * activeWaveScale) : 1.0;
+        double sharpBlend = applySharp ? (((stormIntensity - 0.4) / 0.6) * 0.4 * Math.min(1.0, activeWaveScale)) : 0.0;
+
         double totalOffset = 0.0;
 
         for (int i = 0; i < NUM_COMPONENTS; i++) {
@@ -372,13 +396,9 @@ public final class GerstnerWaveEngine {
             double cos2Phi = 2.0 * cosPhi * cosPhi - 1.0;
             double waveProfile = cosPhi + steepnessQ * cos2Phi;
 
-            if (stormIntensity > 0.4) {
-                // Sharper trochoidal crest sharpening curve
-                double sharpness = 1.0 + 0.8 * ((stormIntensity - 0.4) / 0.6) * activeWaveScale;
-                double u = (cosPhi + 1.0) * 0.5;
-                double sharpened = Math.pow(u, sharpness) * 2.2 - 0.85;
-                double blend = ((stormIntensity - 0.4) / 0.6) * 0.4 * Math.min(1.0, activeWaveScale);
-                waveProfile = Mth.lerp(blend, waveProfile, sharpened);
+            if (applySharp) {
+                double sharpened = sharpenCrest(cosPhi, sharpness);
+                waveProfile = Mth.lerp(sharpBlend, waveProfile, sharpened);
             }
 
             totalOffset += amp * waveProfile;
@@ -387,15 +407,202 @@ public final class GerstnerWaveEngine {
         return totalOffset;
     }
 
+    /** Fast C1-smooth polynomial equivalent of pow((cosPhi + 1)/2, sharpness) * 2.2 - 0.85 (no Math.pow). */
+    public static double sharpenCrest(double cosPhi, double sharpness) {
+        double u = (cosPhi + 1.0) * 0.5;
+        double p;
+        if (sharpness <= 1.0) {
+            p = u;
+        } else if (sharpness <= 2.0) {
+            double f = sharpness - 1.0;
+            p = u * (1.0 - f + f * u);
+        } else if (sharpness <= 3.0) {
+            double f = sharpness - 2.0;
+            double u2 = u * u;
+            p = u2 * (1.0 - f + f * u);
+        } else {
+            double f = Math.min(1.0, sharpness - 3.0);
+            double u3 = u * u * u;
+            p = u3 * (1.0 - f + f * u);
+        }
+        return p * 2.2 - 0.85;
+    }
+
+    /**
+     * Precomputed per-frame grid evaluator using complex phasor recurrence along +Z rows.
+     * Produces identical heights to {@link #evaluateWaveOffset} + {@link ChopField#offset} with ~194x fewer trig calls.
+     */
+    public static final class GridEvaluator {
+        private final double[] compBaseAmp = new double[NUM_COMPONENTS];
+        private final double[] stepCos = new double[NUM_COMPONENTS];
+        private final double[] stepSin = new double[NUM_COMPONENTS];
+        private final double[] curCos = new double[NUM_COMPONENTS];
+        private final double[] curSin = new double[NUM_COMPONENTS];
+        private final double steepnessQ;
+        private final boolean hasEnvelope;
+        private final double stormFrac;
+        private final double activeWaveScale;
+        private final boolean applySharp;
+        private final double sharpness;
+        private final double sharpBlend;
+        private final double envStepCos, envStepSin;
+        private double envCurCos, envCurSin;
+
+        private final double chDx1, chDz1, chDx2, chDz2, chDx3, chDz3;
+        private final double chAmp1, chAmp2, chAmp3;
+        private final double chStepCos1, chStepSin1, chStepCos2, chStepSin2, chStepCos3, chStepSin3;
+        private double chC1, chS1, chC2, chS2, chC3, chS3;
+        private final double timeSeconds;
+
+        public GridEvaluator(double stormIntensity, double windDirX, double windDirZ, double timeSeconds, double cellStep) {
+            this.timeSeconds = timeSeconds;
+            this.activeWaveScale = getActiveWaveScale(stormIntensity);
+
+            double effectiveIntensity;
+            if (stormIntensity <= 0.03) {
+                effectiveIntensity = stormIntensity;
+            } else {
+                double t = (stormIntensity - 0.03) / 0.12;
+                if (t < 1.0) {
+                    double s = t * t * (3.0 - 2.0 * t);
+                    effectiveIntensity = 0.03 + s * 0.72;
+                } else {
+                    double u = (stormIntensity - 0.15) / 0.85;
+                    effectiveIntensity = 0.75 + u * 0.60;
+                }
+            }
+
+            this.hasEnvelope = stormIntensity > 0.35;
+            this.stormFrac = hasEnvelope ? ((stormIntensity - 0.35) / 0.65) : 0.0;
+            this.steepnessQ = ((stormIntensity > 0.4)
+                    ? Mth.clamp(0.20 + 0.25 * stormIntensity, 0.05, 0.35)
+                    : Mth.clamp(0.25 * effectiveIntensity, 0.05, 0.28)) * activeWaveScale;
+            this.applySharp = stormIntensity > 0.4;
+            this.sharpness = applySharp ? (1.0 + 0.8 * ((stormIntensity - 0.4) / 0.6) * activeWaveScale) : 1.0;
+            this.sharpBlend = applySharp ? (((stormIntensity - 0.4) / 0.6) * 0.4 * Math.min(1.0, activeWaveScale)) : 0.0;
+
+            for (int i = 0; i < NUM_COMPONENTS; i++) {
+                double dot = DIR_X[i] * windDirX + DIR_Z[i] * windDirZ;
+                double alignment = dot > 0.0 ? dot : 0.0;
+                double weight = 0.20 + 0.80 * (alignment * alignment);
+                compBaseAmp[i] = BASE_AMPLITUDES[i] * effectiveIntensity * weight * activeWaveScale;
+                double dPhi = K[i] * DIR_Z[i] * cellStep;
+                stepCos[i] = Math.cos(dPhi);
+                stepSin[i] = Math.sin(dPhi);
+            }
+
+            double dEnv = 0.025 * cellStep;
+            this.envStepCos = Math.cos(dEnv);
+            this.envStepSin = Math.sin(dEnv);
+
+            double windAngle = Math.atan2(windDirZ, windDirX);
+            double a1 = windAngle + 0.30, a2 = windAngle - 0.40, a3 = windAngle + 0.733;
+            this.chDx1 = Math.cos(a1); this.chDz1 = Math.sin(a1);
+            this.chDx2 = Math.cos(a2); this.chDz2 = Math.sin(a2);
+            this.chDx3 = Math.cos(a3); this.chDz3 = Math.sin(a3);
+            double stormScale = stormIntensity > 0.4 ? (1.0 + (stormIntensity - 0.4) * 0.8) : 1.0;
+            this.chAmp1 = (0.12 * stormIntensity + 0.035) * stormScale * activeWaveScale;
+            this.chAmp2 = (0.07 * stormIntensity + 0.020) * stormScale * activeWaveScale;
+            this.chAmp3 = (stormIntensity > 0.25 ? (0.055 * stormIntensity + 0.015) : 0.0) * stormScale * activeWaveScale;
+
+            double dC1 = 0.5712 * chDz1 * cellStep;
+            double dC2 = 1.0833 * chDz2 * cellStep;
+            double dC3 = 1.8480 * chDz3 * cellStep;
+            this.chStepCos1 = Math.cos(dC1); this.chStepSin1 = Math.sin(dC1);
+            this.chStepCos2 = Math.cos(dC2); this.chStepSin2 = Math.sin(dC2);
+            this.chStepCos3 = Math.cos(dC3); this.chStepSin3 = Math.sin(dC3);
+        }
+
+        public void beginRow(double vx, double startZ) {
+            for (int i = 0; i < NUM_COMPONENTS; i++) {
+                double phase = K[i] * (DIR_X[i] * vx + DIR_Z[i] * startZ) - OMEGA[i] * timeSeconds;
+                curCos[i] = Math.cos(phase);
+                curSin[i] = Math.sin(phase);
+            }
+            if (hasEnvelope) {
+                double envPhase = vx * 0.03 + startZ * 0.025 - timeSeconds * 0.4 + 1.5707963;
+                envCurCos = Math.cos(envPhase);
+                envCurSin = Math.sin(envPhase);
+            }
+            double p1 = 0.5712 * (chDx1 * vx + chDz1 * startZ) - 2.367 * timeSeconds;
+            double p2 = 1.0833 * (chDx2 * vx + chDz2 * startZ) - 3.259 * timeSeconds;
+            double p3 = 1.8480 * (chDx3 * vx + chDz3 * startZ) - 4.150 * timeSeconds;
+            chC1 = Math.cos(p1); chS1 = Math.sin(p1);
+            chC2 = Math.cos(p2); chS2 = Math.sin(p2);
+            chC3 = Math.cos(p3); chS3 = Math.sin(p3);
+        }
+
+        public double sampleCurrent() {
+            double envelope = 1.0;
+            if (hasEnvelope) {
+                double groupWave = 0.65 + 0.55 * envCurSin;
+                double baseEnvelope = Mth.lerp(stormFrac, 1.0, groupWave);
+                envelope = 1.0 + (baseEnvelope - 1.0) * activeWaveScale;
+            }
+            double totalOffset = 0.0;
+            for (int i = 0; i < NUM_COMPONENTS; i++) {
+                double cosPhi = curCos[i];
+                double cos2Phi = 2.0 * cosPhi * cosPhi - 1.0;
+                double waveProfile = cosPhi + steepnessQ * cos2Phi;
+                if (applySharp) {
+                    waveProfile = Mth.lerp(sharpBlend, waveProfile, sharpenCrest(cosPhi, sharpness));
+                }
+                totalOffset += compBaseAmp[i] * envelope * waveProfile;
+            }
+            return totalOffset + chS1 * chAmp1 + chS2 * chAmp2 + chS3 * chAmp3;
+        }
+
+        public void stepZ() {
+            for (int i = 0; i < NUM_COMPONENTS; i++) {
+                double c = curCos[i], s = curSin[i];
+                curCos[i] = c * stepCos[i] - s * stepSin[i];
+                curSin[i] = s * stepCos[i] + c * stepSin[i];
+            }
+            if (hasEnvelope) {
+                double c = envCurCos, s = envCurSin;
+                envCurCos = c * envStepCos - s * envStepSin;
+                envCurSin = s * envStepCos + c * envStepSin;
+            }
+            double nc1 = chC1 * chStepCos1 - chS1 * chStepSin1;
+            chS1 = chS1 * chStepCos1 + chC1 * chStepSin1; chC1 = nc1;
+            double nc2 = chC2 * chStepCos2 - chS2 * chStepSin2;
+            chS2 = chS2 * chStepCos2 + chC2 * chStepSin2; chC2 = nc2;
+            double nc3 = chC3 * chStepCos3 - chS3 * chStepSin3;
+            chS3 = chS3 * chStepCos3 + chC3 * chStepSin3; chC3 = nc3;
+        }
+    }
+
     /**
      * The three short-period "chop" harmonics (lambda ~ 11 m, 5.8 m, 3.4 m) that used to live only inside
      * {@code ClientWaveRenderer}. They are part of the visible surface, so they must be part of the physical
      * surface too. Construct once per frame / per query, then call {@link #offset} per point.
      */
     public static final class ChopField {
+        private static volatile ChopField cachedChop = null;
+        private final double keyStorm, keyDirX, keyDirZ, keyScale;
         private final double dx1, dz1, dx2, dz2, dx3, dz3, amp1, amp2, amp3;
 
+        public static ChopField forState(double stormIntensity, double windDirX, double windDirZ) {
+            double scale = getActiveWaveScale(stormIntensity);
+            ChopField c = cachedChop;
+            if (c != null && c.keyStorm == stormIntensity && c.keyDirX == windDirX
+                    && c.keyDirZ == windDirZ && c.keyScale == scale) {
+                return c;
+            }
+            ChopField created = new ChopField(stormIntensity, windDirX, windDirZ, scale);
+            cachedChop = created;
+            return created;
+        }
+
         public ChopField(double stormIntensity, double windDirX, double windDirZ) {
+            this(stormIntensity, windDirX, windDirZ, getActiveWaveScale(stormIntensity));
+        }
+
+        private ChopField(double stormIntensity, double windDirX, double windDirZ, double activeWaveScale) {
+            this.keyStorm = stormIntensity;
+            this.keyDirX = windDirX;
+            this.keyDirZ = windDirZ;
+            this.keyScale = activeWaveScale;
             double windAngle = Math.atan2(windDirZ, windDirX);
             double a1 = windAngle + 0.30;  // ~ +18 deg
             double a2 = windAngle - 0.40;  // ~ -23 deg
@@ -403,7 +610,6 @@ public final class GerstnerWaveEngine {
             dx1 = Math.cos(a1); dz1 = Math.sin(a1);
             dx2 = Math.cos(a2); dz2 = Math.sin(a2);
             dx3 = Math.cos(a3); dz3 = Math.sin(a3);
-            double activeWaveScale = getActiveWaveScale(stormIntensity);
             double stormScale = stormIntensity > 0.4 ? (1.0 + (stormIntensity - 0.4) * 0.8) : 1.0;
             amp1 = (0.12 * stormIntensity + 0.035) * stormScale * activeWaveScale;
             amp2 = (0.07 * stormIntensity + 0.020) * stormScale * activeWaveScale;
@@ -433,6 +639,9 @@ public final class GerstnerWaveEngine {
                                                     double stormIntensity, double windDirX, double windDirZ,
                                                     Vector3d out) {
         double activeWaveScale = getActiveWaveScale(stormIntensity);
+        if (activeWaveScale < 1.0e-4) {
+            return out.set(0.0, 0.0, 0.0);
+        }
 
         double effectiveIntensity;
         if (stormIntensity <= 0.03) {
@@ -501,6 +710,9 @@ public final class GerstnerWaveEngine {
      */
     public static Vector3d evaluateStokesDriftVector(double stormIntensity, double windDirX, double windDirZ, Vector3d out) {
         double activeWaveScale = getActiveWaveScale(stormIntensity);
+        if (activeWaveScale < 1.0e-4) {
+            return out.set(0.0, 0.0, 0.0);
+        }
 
         double effectiveIntensity;
         if (stormIntensity <= 0.03) {

@@ -419,7 +419,7 @@ public final class ShipwrightSpectaclesOverlay {
 
         long gameTime = level.getGameTime();
         if (targetPos != null) {
-            if (cachedResult == null || !targetPos.equals(lastTargetPos) || gameTime < lastScanTick || (gameTime - lastScanTick) > 10L) {
+            if (cachedResult == null || !targetPos.equals(lastTargetPos) || gameTime < lastScanTick || (gameTime - lastScanTick) > 20L) {
                 cachedResult = inspect(level, targetPos);
                 lastTargetPos = targetPos;
                 lastScanTick = gameTime;
@@ -551,5 +551,14 @@ public final class ShipwrightSpectaclesOverlay {
         cachedResult = null;
         lastTargetPos = null;
         lastScanTick = -1L;
+    }
+
+    @SubscribeEvent
+    public static void onLevelUnload(net.neoforged.neoforge.event.level.LevelEvent.Unload event) {
+        if (event.getLevel().isClientSide()) {
+            cachedResult = null;
+            lastTargetPos = null;
+            lastScanTick = -1L;
+        }
     }
 }

@@ -139,7 +139,8 @@ public class ServerPhysicsHandler {
     private static final Map<UUID, Long> STEERING_CACHE_STEP = new ConcurrentHashMap<>();
     /** Per-sublevel cooldown stamp for hull creak sounds. */
     private static final Map<UUID, Long> CREAK_COOLDOWN = new ConcurrentHashMap<>();
-    private static final long STEERING_RESCAN_STEPS = 100L;
+    private static final Map<UUID, Long> BILLOW_COOLDOWN = new ConcurrentHashMap<>();
+    private static final long STEERING_RESCAN_TICKS = 200L;
 
     /** Authoritative helm angle cached per sub-level UUID to bridge sleep/virtualized block entities. */
     private static final Map<UUID, Float> HELM_ANGLE_CACHE = new ConcurrentHashMap<>();
@@ -149,7 +150,7 @@ public class ServerPhysicsHandler {
     private static final Map<UUID, Double> FORWARD_SPEED_CACHE = new ConcurrentHashMap<>();
     /** Previous tick forward heading cached per sub-level UUID for momentum turning redirection. */
     private static final Map<UUID, Vector3d> PREV_HEADING_CACHE = new ConcurrentHashMap<>();
-    private static final Map<UUID, Long> LAST_BILGE_PURGE_TICK = new ConcurrentHashMap<>();
+
 
     /** Cached wind speed and angle sampled on the main server thread. */
     public record CachedWind(float angle, float speed) {
@@ -159,6 +160,14 @@ public class ServerPhysicsHandler {
     /** Dimension-level wind cache keyed by Dimension ResourceKey sampled on the main server thread. */
     private static final Map<ResourceKey<Level>, CachedWind> DIMENSION_WIND_CACHE = new ConcurrentHashMap<>();
     private static final Map<ResourceKey<Level>, double[]> DIMENSION_WIND_VEC_CACHE = new ConcurrentHashMap<>();
+
+    // Per-tick cached config tunables to avoid NightConfig map lookups on the 60-120 Hz physics thread.
+    private static volatile double cfgMinWindSpeed = 0.0;
+    private static volatile double cfgSailThrustMult = 1.0;
+    private static volatile double cfgLinearDragMu = 80.0;
+    private static volatile double cfgQuadraticDragMu = 150.0;
+    private static volatile double cfgAngularDragMu = 300.0;
+    private static volatile double cfgSteerTorqueCoeff = 800.0;
 
     public static CachedWind getDimensionWind(ResourceKey<Level> dimension) {
         if (dimension == null) {
@@ -232,6 +241,13 @@ public class ServerPhysicsHandler {
         if (server == null) {
             return;
         }
+
+        cfgMinWindSpeed = SailingConfig.MIN_WIND_SPEED.get();
+        cfgSailThrustMult = SailingConfig.SAIL_THRUST_MULTIPLIER.get();
+        cfgLinearDragMu = SailingConfig.LINEAR_DRAG_MU.get();
+        cfgQuadraticDragMu = SailingConfig.QUADRATIC_DRAG_MU.get();
+        cfgAngularDragMu = SailingConfig.ANGULAR_DRAG_MU.get();
+        cfgSteerTorqueCoeff = SailingConfig.STEER_TORQUE_COEFF.get();
 
         // Low-pass filter wind vector: 0.985 * current + 0.015 * target in Cartesian space
         // Prevents angle jumping, sudden 180 flips, and ensures natural gradual drift over minutes
@@ -316,12 +332,12 @@ public class ServerPhysicsHandler {
                 STEERING_CACHE.remove(id);
                 STEERING_CACHE_STEP.remove(id);
                 CREAK_COOLDOWN.remove(id);
+                BILLOW_COOLDOWN.remove(id);
                 HELM_ANGLE_CACHE.remove(id);
                 VESSEL_VELOCITY_CACHE.remove(id);
                 FORWARD_SPEED_CACHE.remove(id);
                 PREV_HEADING_CACHE.remove(id);
                 PHYS_DEBUG_TICK.remove(id);
-                LAST_BILGE_PURGE_TICK.remove(id);
                 continue;
             }
             activeSubLevelIds.add(id);
@@ -333,7 +349,7 @@ public class ServerPhysicsHandler {
         }
 
         // Periodic orphan cache eviction (every 100 ticks): clean up disassembled or unloaded contraptions
-        if (stepCounter.get() % 100 == 0) {
+        if (stepCounter.get() % 600 == 0) {
             // This event fires once per physics substep for EVERY dimension's physics system (also ones with no ships),
             // and the caches are shared by all dimensions. Retain the ships of every level, not just this one, or a
             // ship-less dimension wipes the helm angle / velocity / heading of ships sailing elsewhere.
@@ -356,12 +372,12 @@ public class ServerPhysicsHandler {
             STEERING_CACHE.keySet().retainAll(allActive);
             STEERING_CACHE_STEP.keySet().retainAll(allActive);
             CREAK_COOLDOWN.keySet().retainAll(allActive);
+            BILLOW_COOLDOWN.keySet().retainAll(allActive);
             HELM_ANGLE_CACHE.keySet().retainAll(allActive);
             VESSEL_VELOCITY_CACHE.keySet().retainAll(allActive);
             FORWARD_SPEED_CACHE.keySet().retainAll(allActive);
             PREV_HEADING_CACHE.keySet().retainAll(allActive);
             PHYS_DEBUG_TICK.keySet().retainAll(allActive);
-            LAST_BILGE_PURGE_TICK.keySet().retainAll(allActive);
         }
     }
 
@@ -378,7 +394,7 @@ public class ServerPhysicsHandler {
         CachedWind cachedWind = getDimensionWind(level.dimension());
         float rawWindAngle = cachedWind.angle();
         float rawWindSpeed = cachedWind.speed();
-        double effectiveWindSpeed = Math.max(SailingConfig.MIN_WIND_SPEED.get(), rawWindSpeed * 20.0);
+        double effectiveWindSpeed = Math.max(cfgMinWindSpeed, rawWindSpeed * 20.0);
         double windRad = Math.toRadians(rawWindAngle);
         Vector3d trueWindWorld = new Vector3d(-Math.sin(windRad), 0.0, Math.cos(windRad))
                 .mul(effectiveWindSpeed);
@@ -493,16 +509,6 @@ public class ServerPhysicsHandler {
         float targetDraft = steering.targetDraft();
 
         double baseWaterSurfaceY = waterSurfaceY(level, subLevel, keelWorldY, hullHeight);
-        // Open sea: waterSurfaceY() reports the first block ABOVE the water row (63.0), but the visible mean
-        // plane (and the wave mesh the player sees) is at WaveSurface.MEAN_WATER_Y. Use the shared datum.
-        final var hullBounds = subLevel.boundingBox();
-        final boolean waveColumn = baseWaterSurfaceY > Double.NEGATIVE_INFINITY
-                && WaveSurface.isWaveColumn(level,
-                        Mth.floor((hullBounds.minX() + hullBounds.maxX()) * 0.5),
-                        Mth.floor((hullBounds.minZ() + hullBounds.maxZ()) * 0.5));
-        if (waveColumn) {
-            baseWaterSurfaceY = WaveSurface.MEAN_WATER_Y;
-        }
 
         // 4-point wave surface sampling around hull extremes (bow, stern, port, starboard)
         double halfLength = hullLength * 0.5;
@@ -513,6 +519,28 @@ public class ServerPhysicsHandler {
         Vector3d sternPos = new Vector3d(hullCenterWorld).sub(new Vector3d(forwardWorld).mul(halfLength));
         Vector3d portPos = new Vector3d(hullCenterWorld).sub(new Vector3d(starboardWorld).mul(halfBeam));
         Vector3d starPos = new Vector3d(hullCenterWorld).add(new Vector3d(starboardWorld).mul(halfBeam));
+
+        // Open sea datum check: test center first, then fall back to >= 2 hull extremes so a 1-block pier or
+        // sandbar under the exact hull center does not snap wave buoyancy off for a tick.
+        final var hullBounds = subLevel.boundingBox();
+        boolean waveColumn = false;
+        if (baseWaterSurfaceY > Double.NEGATIVE_INFINITY) {
+            if (WaveSurface.isWaveColumn(level,
+                    Mth.floor((hullBounds.minX() + hullBounds.maxX()) * 0.5),
+                    Mth.floor((hullBounds.minZ() + hullBounds.maxZ()) * 0.5))) {
+                waveColumn = true;
+            } else {
+                int wc = 0;
+                if (WaveSurface.isWaveColumn(level, Mth.floor(bowPos.x), Mth.floor(bowPos.z))) wc++;
+                if (WaveSurface.isWaveColumn(level, Mth.floor(sternPos.x), Mth.floor(sternPos.z))) wc++;
+                if (WaveSurface.isWaveColumn(level, Mth.floor(portPos.x), Mth.floor(portPos.z))) wc++;
+                if (WaveSurface.isWaveColumn(level, Mth.floor(starPos.x), Mth.floor(starPos.z))) wc++;
+                waveColumn = wc >= 2;
+            }
+        }
+        if (waveColumn) {
+            baseWaterSurfaceY = WaveSurface.MEAN_WATER_Y;
+        }
 
         double time = level != null ? (double) level.getGameTime() : 0.0;
         double offsetBow = WAVE_HEIGHT_HOOK.getWaveHeight(level, bowPos.x, bowPos.z, time);
@@ -537,32 +565,23 @@ public class ServerPhysicsHandler {
 
         double wavePitchTarget = 0.0;
         double waveRollTarget = 0.0;
+        double hullSlopeFwd = 0.0;
+        double hullSlopeRight = 0.0;
         if (hasActiveWaves) {
             double effectiveLength = Math.max(6.0, hullLength * 0.7);
             double effectiveBeam = Math.max(4.0, hullBeam * 0.7);
             double rotAtten = rotationAttenuation;
+            // Pitch: positive = bow up; Roll: rollAngle = localGravityUp.dot(localRight) is positive when starboard is higher than port.
             wavePitchTarget = Mth.clamp(Math.atan2(offsetBow - offsetStern, effectiveLength) * rotAtten, -0.35, 0.35);
-            waveRollTarget = Mth.clamp(Math.atan2(offsetPort - offsetStarboard, effectiveBeam) * rotAtten, -0.40, 0.40);
+            waveRollTarget = Mth.clamp(Math.atan2(offsetStarboard - offsetPort, effectiveBeam) * rotAtten, -0.40, 0.40);
+            // Hull-scale wave slopes directly from the 4 already-sampled points (filters out 0.5m chop noise and saves 12 wave evals/substep).
+            hullSlopeFwd = Mth.clamp((offsetBow - offsetStern) / Math.max(2.0, hullLength), -0.35, 0.35);
+            hullSlopeRight = Mth.clamp((offsetStarboard - offsetPort) / Math.max(2.0, hullBeam), -0.35, 0.35);
         }
 
         double rawMeanWaveOffset = (offsetBow + offsetStern + offsetPort + offsetStarboard) * 0.25;
         double attenuatedWaveOffset = waveColumn ? (rawMeanWaveOffset * heaveAttenuation) : 0.0;
-
-        // 3-point longitudinal keel slope sampling using the shared shaped/tapered WaveSurface normal.
         var waveState = GerstnerWaveEngine.getDimensionState(level);
-        double avgSlopeX = 0.0;
-        double avgSlopeZ = 0.0;
-        if (hasActiveWaves) {
-            Vector3d nTmp = new Vector3d();
-            for (Vector3d pt : new Vector3d[]{bowPos, hullCenterWorld, sternPos}) {
-                WaveSurface.normal(level, pt.x, pt.z, 0.0f, nTmp);
-                double invY = 1.0 / Math.max(nTmp.y, 1.0e-3);
-                avgSlopeX += -nTmp.x * invY;
-                avgSlopeZ += -nTmp.z * invY;
-            }
-            avgSlopeX /= 3.0;
-            avgSlopeZ /= 3.0;
-        }
 
         // Ride-height reference = the shared wave surface (shaped offsets are >= 0, so the old
         // "anti-flooding trough clamp" is no longer needed; heave attenuation still lets heavy hulls cut through).
@@ -575,13 +594,13 @@ public class ServerPhysicsHandler {
         boolean hasEnclosedHold = steering.interiorAirVolume() > 50 || steering.hullHeight() >= 3.0;
         // anchored is already evaluated above for momentum redirection
 
-        // Weather2 Storm & Tornado Physics Interaction
+        // Weather2 Storm & Tornado Physics Interaction (buffets transformed into ship-local roll/pitch axes)
         Weather2Compat.StormData nearestStorm = Weather2Compat.getNearestStorm(level, worldPos.x(), worldPos.z(), 256.0);
         StormPhysicsResult stormResult = applyStormAndTornadoForces(
                 body, nearestStorm, worldPos, shipVelWorld,
                 steering.blockCount(), hasEnclosedHold, anchored,
                 steering.sailAreaEfficiency(), steering.sailCount(),
-                time, dt
+                time, dt, pose, localForward, localRight
         );
 
         // Task 3.1: Raft Flotation Check: Flat vessels with minimal draft (T < 0.5m)
@@ -593,7 +612,6 @@ public class ServerPhysicsHandler {
         if (afloat && meanWaterSurfaceY > Double.NEGATIVE_INFINITY && !stormResult.isLiftedByTornado()) {
             applyRideHeightSpring(body, meanWaterSurfaceY, keelWorldY, targetDraft, dt, isCalmWeather);
         }
-
         // Non-tornado vertical launch cap: prevent mob collisions or physics spikes from catapulting vessels into space.
         if (!stormResult.isLiftedByTornado()) {
             Vector3d curVel = new Vector3d(body.getLinearVelocity());
@@ -601,6 +619,9 @@ public class ServerPhysicsHandler {
                 body.addLinearAndAngularVelocity(new Vector3d(0.0, 4.0 - curVel.y, 0.0), new Vector3d());
             }
         }
+
+        // Refresh velocity snapshot after storm, buoyancy & launch-cap impulses so drag and anchor lock see live velocity.
+        shipVelWorld.set(body.getLinearVelocity());
 
         // ---- Flotation gate: beached ships get ground friction only (unless airborne in tornado) --------
         if (!afloat && submergedSamples == 0 && !stormResult.isLiftedByTornado()) {
@@ -637,7 +658,7 @@ public class ServerPhysicsHandler {
         if (!anchored && !calmWind && !noSailArea) {
             thrustWorld.set(SailAerodynamics.calculateSailForce(
                     trueWindWorld, shipVelWorld, forwardWorld, starboardWorld, 1.0));
-            thrustWorld.mul(SailingConfig.SAIL_THRUST_MULTIPLIER.get()
+            thrustWorld.mul(cfgSailThrustMult
                     * sailAreaEfficiency);
             // Preserve sign along vessel heading: positive = forward sail drive, negative = in-irons headwind pushback.
             signedThrustN = Mth.clamp(thrustWorld.dot(forwardWorld), -maxAeroForce, maxAeroForce);
@@ -690,8 +711,8 @@ public class ServerPhysicsHandler {
 
         // Fossen Wetted Surface Approximation: Hull drag scales modestly with vessel displacement (volume^(2/3) or mass^(1/3))
         double hullDragScale = Math.pow(totalMass / 10000.0, 0.33);
-        double dragForceMag = (SailingConfig.LINEAR_DRAG_MU.get() * planarSpeed
-                + SailingConfig.QUADRATIC_DRAG_MU.get() * planarSpeed * planarSpeed) * hullDragScale;
+        double dragForceMag = (cfgLinearDragMu * planarSpeed
+                + cfgQuadraticDragMu * planarSpeed * planarSpeed) * hullDragScale;
 
         if (anchored) {
             // Capstan anchor lock: exponential planar freeze + full yaw/roll/pitch stabilization + downward hold.
@@ -731,7 +752,7 @@ public class ServerPhysicsHandler {
             Vector3d dragImpulse = pose.transformNormalInverse(dragForce, new Vector3d()).mul(dt * massScale);
             body.applyLinearAndAngularImpulse(dragImpulse, new Vector3d(), true);
 
-            float activeHelmAngle = getUnifiedSteeringAngle(subLevel, getRudders(subLevel));
+            float activeHelmAngle = getUnifiedSteeringAngle(subLevel, steering.rudders());
             applyHydrodynamicForces(body, pose, shipVelWorld, omegaWorld, planarSpeed,
                     !hasActiveThrust, activeHelmAngle, dt, massScale, dragForceMag, localRight);
         } else if (planarSpeed > 1.0e-9 || omegaWorld.lengthSquared() > 1.0e-12) {
@@ -739,21 +760,16 @@ public class ServerPhysicsHandler {
             // suppressed when the rudder is deflected (otherwise it wipes out
             // the steering torque applied immediately afterward).
             float activeHelmAngle = !anchored
-                    ? getUnifiedSteeringAngle(subLevel, getRudders(subLevel)) : 0.0f;
+                    ? getUnifiedSteeringAngle(subLevel, steering.rudders()) : 0.0f;
             applyHydrodynamicForces(body, pose, shipVelWorld, omegaWorld, planarSpeed,
                     !hasActiveThrust, activeHelmAngle, dt, massScale, dragForceMag, localRight);
         }
 
         // ---- Wave-Slope Surge/Sway Decomposition & Anti-Stall Decoupling ----
         if (!anchored && afloat && hasActiveWaves) {
-            Vector3d waveSlopeForceWorld = new Vector3d(
-                    -totalMass * 9.81 * avgSlopeX * heaveAttenuation,
-                    0.0,
-                    -totalMass * 9.81 * avgSlopeZ * heaveAttenuation
-            );
-            Vector3d waveSlopeForceLocal = pose.transformNormalInverse(waveSlopeForceWorld, new Vector3d());
-            double surgeForce = waveSlopeForceLocal.dot(localForward); // positive = forward push, negative = opposing
-            double swayForce = waveSlopeForceLocal.dot(localRight);
+            double surgeForce = -totalMass * 9.81 * hullSlopeFwd * heaveAttenuation;
+            // Attenuate lateral beam-sea slope slide by 75% to match keeled lateral hull resistance and boat slope drift.
+            double swayForce = -totalMass * 9.81 * hullSlopeRight * heaveAttenuation * 0.25;
 
             // Never allow opposing wave slopes to act as a brick wall against forward motion
             if (surgeForce < 0.0) {
@@ -776,9 +792,10 @@ public class ServerPhysicsHandler {
         }
 
         // ---- Storm Wave Orbital Push (Stokes Drift) -------------------------
-        // During storms (S > 0.4), apply a horizontal Stokes wave drift force along wave propagation direction
-        if (!anchored && stormIntensity > 0.4 && afloat) {
-            double stokesForceMag = (stormIntensity - 0.4) * 350.0 * Math.sqrt(totalMass / 1000.0);
+        // During open-sea storms (S > 0.4), apply horizontal Stokes wave drift scaled by active wave aggressiveness.
+        if (!anchored && stormIntensity > 0.4 && afloat && hasActiveWaves) {
+            double waveScale = Math.min(1.5, GerstnerWaveEngine.getActiveWaveScale(stormIntensity));
+            double stokesForceMag = (stormIntensity - 0.4) * 350.0 * Math.sqrt(totalMass / 1000.0) * waveScale;
             Vector3d stokesForceWorld = new Vector3d(
                     waveState.smoothedWindDirX * stokesForceMag,
                     0.0,
@@ -816,9 +833,10 @@ public class ServerPhysicsHandler {
         // per-sublevel cooldown so the creak reads as occasional groaning
         // rather than a constant loop.
         if (!anchored && (Math.abs(omegaWorld.x) > 0.05 || Math.abs(omegaWorld.y) > 0.05 || Math.abs(omegaWorld.z) > 0.05)) {
+            long nowTick = level.getGameTime();
             Long lastCreak = CREAK_COOLDOWN.get(subLevel.getUniqueId());
-            if (lastCreak == null || stepCounter.get() - lastCreak >= 60L) {
-                CREAK_COOLDOWN.put(subLevel.getUniqueId(), stepCounter.get());
+            if (lastCreak == null || nowTick < lastCreak || nowTick - lastCreak >= 60L) {
+                CREAK_COOLDOWN.put(subLevel.getUniqueId(), nowTick);
                 MinecraftServer srv = level.getServer();
                 if (srv != null) {
                     BlockPos soundPos = BlockPos.containing(worldPos.x(), worldPos.y(), worldPos.z());
@@ -833,6 +851,8 @@ public class ServerPhysicsHandler {
         // Task 2: Under active thrust, do NOT apply deadband velocity clamping or exponential
         // decay to linear velocity, allowing single-tick accelerations to build naturally.
         if (!anchored && !hasActiveThrust && planarSpeed < 0.05) {
+            Vector3d liveVelSnap = new Vector3d(body.getLinearVelocity());
+            Vector3d liveOmegaSnap = new Vector3d(body.getAngularVelocity());
             Vector3d worldUpSnap = new Vector3d(0.0, 1.0, 0.0);
             Vector3d localGravityUpSnap = pose.transformNormalInverse(worldUpSnap, new Vector3d());
             double snapRoll = localGravityUpSnap.dot(localRight);
@@ -840,12 +860,12 @@ public class ServerPhysicsHandler {
 
             double keep = Math.exp(-12.0 * dt);
             Vector3d planarDelta = new Vector3d(
-                    shipVelWorld.x * (keep - 1.0), 0.0,
-                    shipVelWorld.z * (keep - 1.0));
+                    liveVelSnap.x * (keep - 1.0), 0.0,
+                    liveVelSnap.z * (keep - 1.0));
             Vector3d angDelta = new Vector3d();
             if (Math.abs(snapRoll) < 0.03 && Math.abs(snapPitch) < 0.03) {
-                angDelta.set(omegaWorld.x * (keep - 1.0), 0.0,
-                             omegaWorld.z * (keep - 1.0));
+                angDelta.set(liveOmegaSnap.x * (keep - 1.0), 0.0,
+                             liveOmegaSnap.z * (keep - 1.0));
             }
             body.addLinearAndAngularVelocity(planarDelta, angDelta);
         }
@@ -853,20 +873,27 @@ public class ServerPhysicsHandler {
         // ---- Wind vanes ----------------------------------------------------------
         updateWindVanes(steering.vanes(), forwardWorld, trueWindWorld, shipVelWorld);
 
-        if (stepCounter.get() % 20L == 0L && thrustMag > 1.0e-9) {
-            SereneSailing.LOGGER.debug(String.format(
-                    "[SereneSailing] %s | wind %.2f m/s @ %.0f deg | thrust %.0f N | speed %.2f m/s",
-                    subLevel.getName(), effectiveWindSpeed, rawWindAngle,
-                    thrustMag, shipVelWorld.length()));
+        if (thrustMag > 1.0e-9) {
+            if (LOGGER.isDebugEnabled() && stepCounter.get() % 60L == 0L) {
+                LOGGER.debug(String.format(
+                        "[SereneSailing] %s | wind %.2f m/s @ %.0f deg | thrust %.0f N | speed %.2f m/s",
+                        subLevel.getName(), effectiveWindSpeed, rawWindAngle,
+                        thrustMag, shipVelWorld.length()));
+            }
 
-            // Wind billow while the sails generate near-maximum lift.
+            // Wind billow while the sails generate near-maximum lift (throttled to 100 game ticks = 5s).
             double maxAeroRef = steering.sailAreaEfficiency() * FORCE_PER_FULL_SAIL_N;
-            if (!anchored && maxAeroRef > 0.0 && signedThrustN >= maxAeroRef * 0.75 && stepCounter.get() % 100L == 0L) {
-                MinecraftServer srv = level.getServer();
-                if (srv != null) {
-                    BlockPos soundPos = BlockPos.containing(worldPos.x(), worldPos.y(), worldPos.z());
-                    srv.execute(() -> level.playSound(null, soundPos,
-                            ModSounds.WIND_BILLOW.get(), SoundSource.AMBIENT, 0.7f, 1.0f));
+            if (!anchored && maxAeroRef > 0.0 && signedThrustN >= maxAeroRef * 0.75) {
+                long nowTick = level.getGameTime();
+                Long lastBillow = BILLOW_COOLDOWN.get(subLevelId);
+                if (lastBillow == null || nowTick < lastBillow || nowTick - lastBillow >= 100L) {
+                    BILLOW_COOLDOWN.put(subLevelId, nowTick);
+                    MinecraftServer srv = level.getServer();
+                    if (srv != null) {
+                        BlockPos soundPos = BlockPos.containing(worldPos.x(), worldPos.y(), worldPos.z());
+                        srv.execute(() -> level.playSound(null, soundPos,
+                                ModSounds.WIND_BILLOW.get(), SoundSource.AMBIENT, 0.7f, 1.0f));
+                    }
                 }
             }
         }
@@ -876,7 +903,7 @@ public class ServerPhysicsHandler {
         // horizontal speed (fwdSpeed) must NEVER be reduced by hydrodynamic/wave/damping
         // forces by more than 2.5% per tick (maxDeltaV = -0.025 * currentSpeed).
         // Works bidirectionally in both forward headway and reverse sternway.
-        if (!anchored && Math.abs(initialFwdSpeed) > 0.05) {
+        if (!anchored && !anchorDropping && Math.abs(initialFwdSpeed) > 0.05) {
             Vector3d currentVelWorld = new Vector3d(body.getLinearVelocity());
             double currentFwdSpeed = currentVelWorld.dot(forwardWorld);
             double deltaFwd = currentFwdSpeed - initialFwdSpeed;
@@ -937,7 +964,7 @@ public class ServerPhysicsHandler {
         // Rotational water damping (all axes, world frame -> local impulse).
         if (omegaWorld.lengthSquared() > 1.0e-12) {
             Vector3d dragTorqueWorld = omegaWorld.mul(
-                    -SailingConfig.ANGULAR_DRAG_MU.get(), new Vector3d());
+                    -cfgAngularDragMu, new Vector3d());
             Vector3d dragTorqueLocal =
                     pose.transformNormalInverse(dragTorqueWorld, new Vector3d()).mul(dt);
             body.applyLinearAndAngularImpulse(new Vector3d(), dragTorqueLocal, true);
@@ -1008,7 +1035,7 @@ public class ServerPhysicsHandler {
                                                       boolean hasActiveThrust,
                                                       double wavePitchTarget,
                                                       double waveRollTarget) {
-        List<RudderInfo> rudders = getRudders(subLevel);
+        List<RudderInfo> rudders = steering.rudders();
 
         // 1. Transform world gravity vertical (0, 1, 0) into ship body-local space
         Vector3d worldUp = new Vector3d(0.0, 1.0, 0.0);
@@ -1019,21 +1046,21 @@ public class ServerPhysicsHandler {
         double rollAngle = Mth.clamp(localGravityUp.dot(localRight), -1.0, 1.0);
         double pitchAngle = Mth.clamp(localGravityUp.dot(localForward), -1.0, 1.0);
 
-        // 3. Local angular velocities around longitudinal (forward) and transverse (right) axes
-        Vector3d omegaLocal = pose.transformNormalInverse(omegaWorld, new Vector3d());
+        // 3. Local angular velocities around longitudinal (forward) and transverse (right) axes (read live after anchor lock)
+        Vector3d liveOmegaWorld = anchored ? new Vector3d(body.getAngularVelocity()) : omegaWorld;
+        Vector3d omegaLocal = pose.transformNormalInverse(liveOmegaWorld, new Vector3d());
         double omegaRoll = omegaLocal.dot(localForward);
         double omegaPitch = omegaLocal.dot(localRight);
 
-        // 4. Velocity-Space PD Attitude Control:
-        // Direct velocity-space stabilization is completely independent of Rapier's internal inertia tensor,
-        // preventing numerical impulse overshoot (which caused large multi-deck ships to topple).
+        // 4. Velocity-Space PD Attitude Control (dt-independent exponential blend, matching ~0.35 at 60 Hz):
         // Roll requires +4.0 * (rollAngle - waveRollTarget) by right-hand rule on localForward!
         double targetOmegaRoll = 4.0 * (rollAngle - waveRollTarget);
         // Pitch requires -4.0 * (pitchAngle - wavePitchTarget) by right-hand rule on localRight!
         double targetOmegaPitch = -4.0 * (pitchAngle - wavePitchTarget);
 
-        double deltaOmegaRoll = (targetOmegaRoll - omegaRoll) * 0.35;
-        double deltaOmegaPitch = (targetOmegaPitch - omegaPitch) * 0.35;
+        double attitudeBlend = 1.0 - Math.exp(-24.0 * dt);
+        double deltaOmegaRoll = (targetOmegaRoll - omegaRoll) * attitudeBlend;
+        double deltaOmegaPitch = (targetOmegaPitch - omegaPitch) * attitudeBlend;
 
         Vector3d deltaOmegaLocal = new Vector3d(localForward).mul(deltaOmegaRoll)
                 .add(new Vector3d(localRight).mul(deltaOmegaPitch));
@@ -1085,17 +1112,18 @@ public class ServerPhysicsHandler {
                     // Blade Bottom Tip  (rudderWorld.y - 0.65): weight 0.35
                     // Blade Mid-Section (rudderWorld.y - 0.15): weight 0.25
                     // Blade Top Stock   (rudderWorld.y + 0.35): weight 0.15
+                    double rudderWaveOffset = WAVE_HEIGHT_HOOK.getWaveHeight(level, rudderWorld.x, rudderWorld.z, level.getGameTime());
                     double rudderSubmersion = 0.0;
-                    if (isPointSubmerged(level, rudderWorld.x, rudderWorld.y - 1.50, rudderWorld.z)) {
+                    if (isFluidWaterAt(level, rudderWorld.x, rudderWorld.y - 1.50 - rudderWaveOffset, rudderWorld.z)) {
                         rudderSubmersion += 0.25;
                     }
-                    if (isPointSubmerged(level, rudderWorld.x, rudderWorld.y - 0.65, rudderWorld.z)) {
+                    if (isFluidWaterAt(level, rudderWorld.x, rudderWorld.y - 0.65 - rudderWaveOffset, rudderWorld.z)) {
                         rudderSubmersion += 0.35;
                     }
-                    if (isPointSubmerged(level, rudderWorld.x, rudderWorld.y - 0.15, rudderWorld.z)) {
+                    if (isFluidWaterAt(level, rudderWorld.x, rudderWorld.y - 0.15 - rudderWaveOffset, rudderWorld.z)) {
                         rudderSubmersion += 0.25;
                     }
-                    if (isPointSubmerged(level, rudderWorld.x, rudderWorld.y + 0.35, rudderWorld.z)) {
+                    if (isFluidWaterAt(level, rudderWorld.x, rudderWorld.y + 0.35 - rudderWaveOffset, rudderWorld.z)) {
                         rudderSubmersion += 0.15;
                     }
 
@@ -1116,30 +1144,28 @@ public class ServerPhysicsHandler {
                     // The old RudderHydrodynamics bridge divided by 800, zeroing
                     // the result. This formula is proven and well-scaled.
                     double thetaRad = Math.toRadians(unifiedSteeringAngle);
-                    yawTorque = -SailingConfig.STEER_TORQUE_COEFF.get() * vSteer
+                    yawTorque = -cfgSteerTorqueCoeff * vSteer
                             * Math.sin(thetaRad) * facingSignSum;
                 }
             }
         }
 
-        double yawImpulse = Math.max(-MAX_YAW_IMPULSE_PER_SUBSTEP,
-                Math.min(MAX_YAW_IMPULSE_PER_SUBSTEP, yawTorque * dt));
+        double yawImpulse = 0.0;
+        if (!anchored) {
+            yawImpulse = Math.max(-MAX_YAW_IMPULSE_PER_SUBSTEP,
+                    Math.min(MAX_YAW_IMPULSE_PER_SUBSTEP, yawTorque * dt));
 
-        // Hydrodynamic Hull Yaw Damping (Nr cross-flow derivative - Fossen / MMG model)
-        // Local yaw angular velocity (rotation about +Y axis)
-        double omegaYaw = omegaLocal.y;
+            // Hydrodynamic Hull Yaw Damping (Nr cross-flow derivative - Fossen / MMG model)
+            double omegaYaw = omegaLocal.y;
+            double YAW_DAMP_LINEAR = 65.0;
+            double YAW_DAMP_QUAD   = 35.0;
+            double yawDampingTorque = -(YAW_DAMP_LINEAR * omegaYaw + YAW_DAMP_QUAD * omegaYaw * Math.abs(omegaYaw));
+            yawImpulse += yawDampingTorque * dt;
 
-        // Linear + quadratic water drag resisting spin
-        double YAW_DAMP_LINEAR = 65.0;
-        double YAW_DAMP_QUAD   = 35.0;
-        double yawDampingTorque = -(YAW_DAMP_LINEAR * omegaYaw + YAW_DAMP_QUAD * omegaYaw * Math.abs(omegaYaw));
-
-        double yawDampingImpulse = yawDampingTorque * dt;
-        yawImpulse += yawDampingImpulse;
-
-        // 6. Apply pure yaw steering torque to rigid body
-        Vector3d yawTorqueVec = new Vector3d(0.0, yawImpulse, 0.0);
-        body.applyLinearAndAngularImpulse(new Vector3d(0.0, 0.0, 0.0), yawTorqueVec, true);
+            // 6. Apply pure yaw steering torque to rigid body
+            Vector3d yawTorqueVec = new Vector3d(0.0, yawImpulse, 0.0);
+            body.applyLinearAndAngularImpulse(new Vector3d(0.0, 0.0, 0.0), yawTorqueVec, true);
+        }
 
         // ---- In-Game Runtime Diagnostic Telemetry (throttled ~1 Hz / 20 ticks) ----
         long lastPhysTick = PHYS_DEBUG_TICK.getOrDefault(subLevel.getUniqueId(), -1L);
@@ -1159,7 +1185,7 @@ public class ServerPhysicsHandler {
         }
 
         // ---- Diagnostic telemetry (throttled ~1 Hz) -------------------------
-        if (stepCounter.get() % 20 == 0 && Math.abs(unifiedSteeringAngle) >= 0.5f) {
+        if (LOGGER.isDebugEnabled() && stepCounter.get() % 60 == 0 && Math.abs(unifiedSteeringAngle) >= 0.5f) {
             Vector3d angVelAfter = new Vector3d(body.getAngularVelocity());
             SereneSailing.LOGGER.debug(String.format(
                     "[STEER-DIAG] SubLevel: %s | HelmAngle: %.1f deg | SubmergedRudders: %d | "
@@ -1227,21 +1253,19 @@ public class ServerPhysicsHandler {
         }
     }
 
-    /** Returns the cached {@link SteeringCache}, rescanning when stale. */
+    /** Returns the cached {@link SteeringCache}, rescanning at most every 10 seconds (200 game ticks) unless invalidated. */
     private static SteeringCache getSteeringCache(ServerSubLevel subLevel) {
         UUID id = subLevel.getUniqueId();
         SteeringCache cached = STEERING_CACHE.get(id);
         Long stamp = STEERING_CACHE_STEP.get(id);
-        // FIX (Bug 6): Always reuse cache for STEERING_RESCAN_STEPS regardless
-        // of rudder count. The old condition `!cached.rudders().isEmpty()` caused
-        // every physics step to rescan O(chunks×16³) on rudderless vessels.
-        if (cached != null && stamp != null
-                && (stepCounter.get() - stamp) < STEERING_RESCAN_STEPS) {
+        long nowTick = subLevel.getLevel() != null ? subLevel.getLevel().getGameTime() : stepCounter.get();
+        if (cached != null && stamp != null && nowTick >= stamp
+                && (nowTick - stamp) < STEERING_RESCAN_TICKS) {
             return cached;
         }
         SteeringCache scanned = scanSteering(subLevel);
         STEERING_CACHE.put(id, scanned);
-        STEERING_CACHE_STEP.put(id, stepCounter.get());
+        STEERING_CACHE_STEP.put(id, nowTick);
         return scanned;
     }
 
@@ -1333,6 +1357,26 @@ public class ServerPhysicsHandler {
             double time,
             double dt
     ) {
+        return applyStormAndTornadoForces(body, storm, worldPos, shipVelWorld, blockCount, hasEnclosedHold,
+                anchored, sailAreaEfficiency, sailCount, time, dt, null, null, null);
+    }
+
+    private static StormPhysicsResult applyStormAndTornadoForces(
+            RigidBodyHandle body,
+            Weather2Compat.StormData storm,
+            org.joml.Vector3dc worldPos,
+            Vector3d shipVelWorld,
+            int blockCount,
+            boolean hasEnclosedHold,
+            boolean anchored,
+            double sailAreaEfficiency,
+            int sailCount,
+            double time,
+            double dt,
+            Pose3dc pose,
+            Vector3d localForward,
+            Vector3d localRight
+    ) {
         if (storm == null || storm.intensityStage() <= 0) {
             return new StormPhysicsResult(false, 0.0, 0.0);
         }
@@ -1369,20 +1413,27 @@ public class ServerPhysicsHandler {
             Vector3d stormWind = new Vector3d(tangentDir).mul(0.7).add(new Vector3d(inwardDir).mul(0.3));
             if (stormWind.lengthSquared() > 1e-4) stormWind.normalize();
 
-            // Tangential cyclonic wind gusts spiraling into storm center
-            Vector3d gustImpulse = new Vector3d(stormWind).mul(stormWindSpeed * (isLightVessel ? 0.25 : 0.15) * dt);
-            if (body != null) {
+            // Tangential cyclonic wind gusts spiraling into storm center (skip horizontal drift when moored in mild gales)
+            if (!anchored && body != null) {
+                Vector3d gustImpulse = new Vector3d(stormWind).mul(stormWindSpeed * (isLightVessel ? 0.25 : 0.15) * dt);
                 body.addLinearAndAngularVelocity(gustImpulse, new Vector3d());
             }
 
-            // Violent wave heeling / pitching buffets:
-            // Tall-masted brigs list heavily (15°–25°) unless sails are reefed (HALF) or furled (ROLLED)
+            // Violent wave heeling / pitching buffets transformed into ship-local roll & pitch axes:
             double deploymentRatio = sailCount > 0 ? (sailAreaEfficiency / (double) sailCount) : 0.25;
             double listTargetRad = Math.toRadians(15.0 + Math.min(stage, 3) * 3.5) * deploymentRatio;
             double heelRollRate = Math.sin(time * 0.15) * listTargetRad * 2.5 * dt;
             double pitchBuffetRate = Math.cos(time * 0.2) * 0.12 * dt;
-            if (body != null) {
-                body.addLinearAndAngularVelocity(new Vector3d(), new Vector3d(pitchBuffetRate, 0.0, heelRollRate));
+            if (!anchored && body != null) {
+                Vector3d buffetWorld;
+                if (pose != null && localForward != null && localRight != null) {
+                    Vector3d buffetLocal = new Vector3d(localForward).mul(heelRollRate)
+                            .add(new Vector3d(localRight).mul(pitchBuffetRate));
+                    buffetWorld = pose.transformNormal(buffetLocal, new Vector3d());
+                } else {
+                    buffetWorld = new Vector3d(pitchBuffetRate, 0.0, heelRollRate);
+                }
+                body.addLinearAndAngularVelocity(new Vector3d(), buffetWorld);
             }
         }
 
@@ -1446,7 +1497,7 @@ public class ServerPhysicsHandler {
                 Vector3d dragDelta = new Vector3d(whirlpool.x - shipVelWorld.x, 0.0, whirlpool.z - shipVelWorld.z)
                         .mul(Math.min(1.0, 1.5 * dt));
 
-                // Extreme heeling (up to 35°):
+                // Extreme heeling (up to 35°) around ship-local longitudinal axis:
                 double heelAngle35 = Math.toRadians(35.0) * vortexProx;
                 double heelImpulse = (Math.sin(time * 0.2) > 0 ? 1.0 : -1.0) * heelAngle35 * 0.6 * dt;
 
@@ -1458,9 +1509,16 @@ public class ServerPhysicsHandler {
                 double involuntaryYaw = anchored ? 0.0 : (0.6 * vortexProx * dt);
 
                 if (body != null) {
+                    Vector3d angImpulse;
+                    if (pose != null && localForward != null) {
+                        angImpulse = pose.transformNormal(new Vector3d(localForward).mul(heelImpulse), new Vector3d());
+                        angImpulse.y += involuntaryYaw;
+                    } else {
+                        angImpulse = new Vector3d(0.0, involuntaryYaw, heelImpulse);
+                    }
                     body.addLinearAndAngularVelocity(
                             new Vector3d(dragDelta.x, heaveImpulse, dragDelta.z),
-                            new Vector3d(0.0, involuntaryYaw, heelImpulse)
+                            angImpulse
                     );
                 }
             }
@@ -1864,6 +1922,28 @@ public class ServerPhysicsHandler {
                     sliceVolumes[ry] = countedVolume;
                 }
             }
+
+            // Compute waterline hull length & beam from lower hull layers (bottom 6 blocks) so wide yardarms up on
+            // tall masts do not inflate hullBeam and weaken wave-roll sampling.
+            int hullSpanLayers = Math.min(gridHeight, 6);
+            int hMinX = Integer.MAX_VALUE, hMaxX = Integer.MIN_VALUE;
+            int hMinZ = Integer.MAX_VALUE, hMaxZ = Integer.MIN_VALUE;
+            for (int ry = 0; ry < hullSpanLayers; ry++) {
+                if (layerMinX[ry] <= layerMaxX[ry]) {
+                    hMinX = Math.min(hMinX, layerMinX[ry]);
+                    hMaxX = Math.max(hMaxX, layerMaxX[ry]);
+                }
+                if (layerMinZ[ry] <= layerMaxZ[ry]) {
+                    hMinZ = Math.min(hMinZ, layerMinZ[ry]);
+                    hMaxZ = Math.max(hMaxZ, layerMaxZ[ry]);
+                }
+            }
+            if (hMinX <= hMaxX && hMinZ <= hMaxZ) {
+                int hw = hMaxX - hMinX + 1;
+                int hd = hMaxZ - hMinZ + 1;
+                hullLength = Math.max(1.0, Math.abs(localForward.x) * hw + Math.abs(localForward.z) * hd);
+                hullBeam = Math.max(1.0, Math.abs(localRight.x) * hw + Math.abs(localRight.z) * hd);
+            }
         } else {
             // Fallback: estimate slice volume evenly
             double avgSlice = (double) blockCount / gridHeight;
@@ -1931,15 +2011,41 @@ public class ServerPhysicsHandler {
      */
     private static double waterSurfaceY(ServerLevel level, ServerSubLevel subLevel, double keelWorldY, double hullHeight) {
         var bounds = subLevel.boundingBox();
-        double centerX = (bounds.minX() + bounds.maxX()) * 0.5;
-        double centerZ = (bounds.minZ() + bounds.maxZ()) * 0.5;
         int lo = (int) Math.floor(keelWorldY) - 3;
         int hi = (int) Math.ceil(keelWorldY + Math.min(hullHeight, 10.0)) + 2;
+        BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos();
+
+        double centerX = (bounds.minX() + bounds.maxX()) * 0.5;
+        double centerZ = (bounds.minZ() + bounds.maxZ()) * 0.5;
+        double surface = findWaterSurfaceInColumn(level, probe, Mth.floor(centerX), Mth.floor(centerZ), lo, hi);
+        if (surface > Double.NEGATIVE_INFINITY) {
+            return surface;
+        }
+        // Fallback to inset hull corners so half-beached hulls or moonpools over a sandbar don't lose buoyancy.
+        double insetX = (bounds.maxX() - bounds.minX()) * 0.25;
+        double insetZ = (bounds.maxZ() - bounds.minZ()) * 0.25;
+        double best = Double.NEGATIVE_INFINITY;
+        best = Math.max(best, findWaterSurfaceInColumn(level, probe, Mth.floor(bounds.minX() + insetX), Mth.floor(bounds.minZ() + insetZ), lo, hi));
+        best = Math.max(best, findWaterSurfaceInColumn(level, probe, Mth.floor(bounds.maxX() - insetX), Mth.floor(bounds.minZ() + insetZ), lo, hi));
+        best = Math.max(best, findWaterSurfaceInColumn(level, probe, Mth.floor(bounds.minX() + insetX), Mth.floor(bounds.maxZ() - insetZ), lo, hi));
+        best = Math.max(best, findWaterSurfaceInColumn(level, probe, Mth.floor(bounds.maxX() - insetX), Mth.floor(bounds.maxZ() - insetZ), lo, hi));
+        return best;
+    }
+
+    private static double findWaterSurfaceInColumn(ServerLevel level, BlockPos.MutableBlockPos probe,
+                                                   int bx, int bz, int lo, int hi) {
+        if (!level.hasChunk(bx >> 4, bz >> 4)) {
+            return Double.NEGATIVE_INFINITY;
+        }
+        probe.set(bx, hi + 1, bz);
+        boolean aboveIsWater = level.getFluidState(probe).is(FluidTags.WATER);
         for (int y = hi; y >= lo; y--) {
-            if (isWaterAt(level, centerX, y, centerZ)
-                    && !isWaterAt(level, centerX, y + 1, centerZ)) {
+            probe.setY(y);
+            boolean curIsWater = level.getFluidState(probe).is(FluidTags.WATER);
+            if (curIsWater && !aboveIsWater) {
                 return y + 1.0;
             }
+            aboveIsWater = curIsWater;
         }
         return Double.NEGATIVE_INFINITY;
     }
@@ -1967,9 +2073,9 @@ public class ServerPhysicsHandler {
         }
 
         // In calm water near equilibrium (depth < 0.05) and low vertical velocity (vy < 0.08),
-        // smoothly damp vy (vy *= 0.5) without applying oscillating impulses so docked ships sit 100% motionless!
+        // smoothly damp vy with a dt-independent exponential decay so docked ships sit motionless.
         if (isCalmWeather && Math.abs(depth) < 0.05 && Math.abs(vel.y) < 0.08) {
-            double dampedVy = vel.y * 0.5;
+            double dampedVy = vel.y * Math.exp(-15.0 * dt);
             body.addLinearAndAngularVelocity(new Vector3d(0.0, dampedVy - vel.y, 0.0), new Vector3d());
             return;
         }
@@ -1988,6 +2094,10 @@ public class ServerPhysicsHandler {
             double vy = (vel.y + pullDv) * Math.exp(-6.0 * dt);
             body.addLinearAndAngularVelocity(new Vector3d(0.0, vy - vel.y, 0.0),
                     new Vector3d());
+        } else if (Math.abs(vel.y) > 1.0e-4) {
+            // Inside [-0.05, 0.0] equilibrium band: apply pure vertical damping without spring bounce.
+            double vy = vel.y * Math.exp(-6.0 * dt);
+            body.addLinearAndAngularVelocity(new Vector3d(0.0, vy - vel.y, 0.0), new Vector3d());
         }
     }
 
@@ -2026,6 +2136,14 @@ public class ServerPhysicsHandler {
         BlockPos probe = BlockPos.containing(x, y - waveOffset, z);
         // A hull sample point can lie in an unloaded chunk; Level#getFluidState would load / generate it synchronously
         // from inside the physics step.
+        if (!level.hasChunkAt(probe)) {
+            return false;
+        }
+        return level.getFluidState(probe).is(FluidTags.WATER);
+    }
+
+    private static boolean isFluidWaterAt(Level level, double x, double y, double z) {
+        BlockPos probe = BlockPos.containing(x, y, z);
         if (!level.hasChunkAt(probe)) {
             return false;
         }
@@ -2170,23 +2288,23 @@ public class ServerPhysicsHandler {
                 STEERING_CACHE.keySet().removeAll(toRemove);
                 STEERING_CACHE_STEP.keySet().removeAll(toRemove);
                 CREAK_COOLDOWN.keySet().removeAll(toRemove);
+                BILLOW_COOLDOWN.keySet().removeAll(toRemove);
                 HELM_ANGLE_CACHE.keySet().removeAll(toRemove);
                 VESSEL_VELOCITY_CACHE.keySet().removeAll(toRemove);
                 FORWARD_SPEED_CACHE.keySet().removeAll(toRemove);
                 PREV_HEADING_CACHE.keySet().removeAll(toRemove);
                 PHYS_DEBUG_TICK.keySet().removeAll(toRemove);
-                LAST_BILGE_PURGE_TICK.keySet().removeAll(toRemove);
             } else {
                 // Fallback for edge case where container is unavailable
                 STEERING_CACHE.clear();
                 STEERING_CACHE_STEP.clear();
                 CREAK_COOLDOWN.clear();
+                BILLOW_COOLDOWN.clear();
                 HELM_ANGLE_CACHE.clear();
                 VESSEL_VELOCITY_CACHE.clear();
                 FORWARD_SPEED_CACHE.clear();
                 PREV_HEADING_CACHE.clear();
                 PHYS_DEBUG_TICK.clear();
-                LAST_BILGE_PURGE_TICK.clear();
                 DIMENSION_WIND_VEC_CACHE.clear();
             }
         }

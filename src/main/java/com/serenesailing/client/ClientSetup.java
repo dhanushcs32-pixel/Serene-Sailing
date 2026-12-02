@@ -30,7 +30,7 @@ import java.util.function.Consumer;
  * <p>Registers dynamic block entity renderers, NeoForge configuration screen factory,
  * and wave aggressiveness sliders injected into Minecraft's Video Settings screen.</p>
  */
-@EventBusSubscriber(modid = SereneSailing.MOD_ID, value = Dist.CLIENT, bus = EventBusSubscriber.Bus.MOD)
+@EventBusSubscriber(modid = SereneSailing.MOD_ID, value = Dist.CLIENT)
 public class ClientSetup {
 
     @SubscribeEvent
@@ -64,7 +64,7 @@ public class ClientSetup {
     /**
      * Injects the Calm and Storm Wave Aggressiveness sliders directly into Minecraft's Options -> Video Settings screen.
      */
-    @EventBusSubscriber(modid = SereneSailing.MOD_ID, value = Dist.CLIENT, bus = EventBusSubscriber.Bus.GAME)
+    @EventBusSubscriber(modid = SereneSailing.MOD_ID, value = Dist.CLIENT)
     public static class VideoSettingsHandler {
 
         @SubscribeEvent
@@ -79,6 +79,7 @@ public class ClientSetup {
                                     try {
                                         SereneSailingClientConfig.CALM_WAVE_AGGRESSIVENESS.set(val);
                                         SereneSailingClientConfig.SPEC.save();
+                                        com.serenesailing.physics.waves.GerstnerWaveEngine.refreshLocalScales();
                                     } catch (Throwable ignored) {
                                     }
                                 });
@@ -89,6 +90,7 @@ public class ClientSetup {
                                     try {
                                         SereneSailingClientConfig.STORM_WAVE_AGGRESSIVENESS.set(val);
                                         SereneSailingClientConfig.SPEC.save();
+                                        com.serenesailing.physics.waves.GerstnerWaveEngine.refreshLocalScales();
                                     } catch (Throwable ignored) {
                                     }
                                 });

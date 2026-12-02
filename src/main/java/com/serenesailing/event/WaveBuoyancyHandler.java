@@ -41,6 +41,7 @@ public final class WaveBuoyancyHandler {
     /** Fraction of g*sin(theta) applied as downslope acceleration [blocks/tick^2 per unit slope]. */
     private static final double BOAT_SLOPE_DRIFT = 0.0245 * 0.25;
     private static final double BOAT_MAX_DRIFT_IMPULSE = 0.01;
+    private static final ThreadLocal<Vector3d> SCRATCH_NORMAL = ThreadLocal.withInitial(Vector3d::new);
 
     private WaveBuoyancyHandler() {}
 
@@ -95,7 +96,7 @@ public final class WaveBuoyancyHandler {
                 -BOAT_MAX_VERTICAL_IMPULSE, BOAT_MAX_VERTICAL_IMPULSE);
 
         // Slide gently down the face of the wave: the horizontal part of the surface normal points downhill.
-        Vector3d n = WaveSurface.normal(boat.level(), boat.getX(), boat.getZ(), 0.0f, new Vector3d());
+        Vector3d n = WaveSurface.normal(boat.level(), boat.getX(), boat.getZ(), 0.0f, SCRATCH_NORMAL.get());
         double slope = Math.sqrt(n.x * n.x + n.z * n.z) / Math.max(n.y, 1.0e-3);
         double dx = 0.0;
         double dz = 0.0;
@@ -117,7 +118,7 @@ public final class WaveBuoyancyHandler {
         if (!swimmer && !(e instanceof ItemEntity)) {
             return;
         }
-        if (e.isPassenger() || e.onGround() || !e.isInWater() || !eligible(e)) {
+        if (e.isPassenger() || e.onGround() || !e.isInWater() || e.getBoundingBox().maxY < 61.5 || !eligible(e)) {
             return;
         }
         if (e instanceof Player p && (p.getAbilities().flying || p.isSpectator())) {

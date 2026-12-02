@@ -169,40 +169,31 @@ public class ShipHullAirPocketHelper {
         return HoldBlocks.isHull(level.getBlockState(pos));
     }
 
+    private static boolean isSuppressedWaterSound(Holder<SoundEvent> sound) {
+        if (sound == null || !sound.isBound()) return false;
+        SoundEvent se = sound.value();
+        return se == SoundEvents.PLAYER_SPLASH
+                || se == SoundEvents.PLAYER_SPLASH_HIGH_SPEED
+                || se == SoundEvents.GENERIC_SPLASH
+                || se == SoundEvents.PLAYER_SWIM
+                || se == SoundEvents.GENERIC_SWIM;
+    }
+
     @SubscribeEvent
     public static void onPlaySoundAtEntity(PlayLevelSoundEvent.AtEntity event) {
+        if (!isSuppressedWaterSound(event.getSound())) return;
         Entity entity = event.getEntity();
-        if (entity == null) return;
-        if (isEntityInDryShipHold(event.getLevel(), entity.position())) {
-            Holder<SoundEvent> sound = event.getSound();
-            if (sound != null && sound.isBound()) {
-                SoundEvent se = sound.value();
-                if (se == SoundEvents.PLAYER_SPLASH
-                        || se == SoundEvents.PLAYER_SPLASH_HIGH_SPEED
-                        || se == SoundEvents.GENERIC_SPLASH
-                        || se == SoundEvents.PLAYER_SWIM
-                        || se == SoundEvents.GENERIC_SWIM) {
-                    event.setCanceled(true);
-                }
-            }
+        if (entity != null && isEntityInDryShipHold(event.getLevel(), entity.position())) {
+            event.setCanceled(true);
         }
     }
 
     @SubscribeEvent
     public static void onPlaySoundAtPosition(PlayLevelSoundEvent.AtPosition event) {
+        if (!isSuppressedWaterSound(event.getSound())) return;
         Vec3 pos = event.getPosition();
         if (pos != null && isEntityInDryShipHold(event.getLevel(), pos)) {
-            Holder<SoundEvent> sound = event.getSound();
-            if (sound != null && sound.isBound()) {
-                SoundEvent se = sound.value();
-                if (se == SoundEvents.PLAYER_SPLASH
-                        || se == SoundEvents.PLAYER_SPLASH_HIGH_SPEED
-                        || se == SoundEvents.GENERIC_SPLASH
-                        || se == SoundEvents.PLAYER_SWIM
-                        || se == SoundEvents.GENERIC_SWIM) {
-                    event.setCanceled(true);
-                }
-            }
+            event.setCanceled(true);
         }
     }
 }
